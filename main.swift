@@ -2048,11 +2048,11 @@ enum Updates {
     /// ClaudeDictate.dmg, the only name that versions up to 0.9.2 look for.
     static let imageName = "VoiceHitch.dmg"
     static let appName = "VoiceHitch.app"
-    static let latestAPI = URL(string: "https://api.github.com/repos/Malankar/claude-dictate/releases/latest")!
+    static let latestAPI = URL(string: "https://api.github.com/repos/Malankar/voicehitch/releases/latest")!
     /// Downloads are only taken from this project's own release files.
-    /// The second address is there for the day the repository gets the new name.
-    static let releaseDownloads = ["https://github.com/Malankar/claude-dictate/releases/download/",
-                                   "https://github.com/Malankar/voicehitch/releases/download/"]
+    /// The second address is the one from before the repository was renamed.
+    static let releaseDownloads = ["https://github.com/Malankar/voicehitch/releases/download/",
+                                   "https://github.com/Malankar/claude-dictate/releases/download/"]
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }

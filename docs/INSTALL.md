@@ -1,6 +1,6 @@
 ## Install
 
-All releases are on the [Releases page](https://github.com/Malankar/claude-dictate/releases/latest).
+All releases are on the [Releases page](https://github.com/Malankar/voicehitch/releases/latest).
 
 ### Before you start
 
@@ -31,7 +31,7 @@ All releases are on the [Releases page](https://github.com/Malankar/claude-dicta
 
 ### macOS
 
-1. [**Download VoiceHitch.dmg**](https://github.com/Malankar/claude-dictate/releases/latest/download/VoiceHitch.dmg),
+1. [**Download VoiceHitch.dmg**](https://github.com/Malankar/voicehitch/releases/latest/download/VoiceHitch.dmg),
    open it, and drag VoiceHitch into your Applications folder.
 
    VoiceHitch is not signed with an Apple Developer certificate, so macOS

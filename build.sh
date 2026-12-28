@@ -33,7 +33,7 @@ fi
 
 # Disk images: the app next to a shortcut to /Applications, so users drag one
 # onto the other. The file names have no version, so the README can link to
-# https://github.com/Malankar/claude-dictate/releases/latest/download/VoiceHitch.dmg
+# https://github.com/Malankar/voicehitch/releases/latest/download/VoiceHitch.dmg
 #
 # The app was called ClaudeDictate up to 0.9.2. The updater in those versions
 # only takes a ClaudeDictate.dmg with a ClaudeDictate.app in it, so the same app

@@ -88,7 +88,7 @@ VoiceHitch checks this at launch and tells you what is missing.
 
 ## Install
 
-1. [**Download VoiceHitch.dmg**](https://github.com/Malankar/claude-dictate/releases/latest/download/VoiceHitch.dmg),
+1. [**Download VoiceHitch.dmg**](https://github.com/Malankar/voicehitch/releases/latest/download/VoiceHitch.dmg),
    open it, and drag VoiceHitch into Applications.
 2. The app is not signed with an Apple Developer certificate, so run this once
    in Terminal before opening it:
