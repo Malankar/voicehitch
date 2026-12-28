@@ -10,6 +10,10 @@
 // - Gemini: `agy` (Antigravity CLI). F5 starts and stops the recording. The
 //   transcript stays in the prompt box, and Ctrl+G hands it to an "editor",
 //   a small script that saves it to the same file and empties the box.
+// - ChatGPT: `codex` (Codex CLI). It has no dictation key, so this helper records
+//   the audio and hands the clip to a hidden `codex app-server`, which turns it
+//   into text (see `CodexLine`). For the live words it also hands over each
+//   phrase as soon as the speaker pauses (see `PhraseCutter`).
 //
 // Either way no model is asked anything. Holding the dictation key (Fn by
 // default) records; a double-tap starts hands-free mode, stopped by the next
@@ -85,12 +89,13 @@ enum DictationKey: String, CaseIterable {
 /// The user's key choices, kept in UserDefaults.
 /// The AI tool whose voice dictation is used.
 enum Provider: String, CaseIterable {
-    case claude, gemini
+    case claude, gemini, codex
 
     var label: String {
         switch self {
         case .claude: return "Claude"
         case .gemini: return "Gemini"
+        case .codex: return "ChatGPT"
         }
     }
     /// The program to run, and what its maker calls it.
@@ -98,30 +103,35 @@ enum Provider: String, CaseIterable {
         switch self {
         case .claude: return "claude"
         case .gemini: return "agy"
+        case .codex: return "codex"
         }
     }
     var toolName: String {
         switch self {
         case .claude: return "Claude Code"
         case .gemini: return "Antigravity CLI"
+        case .codex: return "Codex CLI"
         }
     }
     var account: String {
         switch self {
         case .claude: return "Claude subscription"
         case .gemini: return "Google"
+        case .codex: return "ChatGPT"
         }
     }
     var signInCommand: String {
         switch self {
         case .claude: return "claude auth login"
         case .gemini: return "agy login"
+        case .codex: return "codex login"
         }
     }
     var installPage: URL {
         switch self {
         case .claude: return URL(string: "https://claude.com/claude-code")!
         case .gemini: return URL(string: "https://antigravity.google/docs/cli/install")!
+        case .codex: return URL(string: "https://github.com/openai/codex#readme")!
         }
     }
     /// The key that starts a recording, and stops it again.
@@ -129,13 +139,14 @@ enum Provider: String, CaseIterable {
         switch self {
         case .claude: return " "
         case .gemini: return "\u{1B}[15~"  // F5
+        case .codex: return ""  // It has none; this app records.
         }
     }
     /// Rows of the hidden terminal. The Antigravity CLI grows its prompt box
     /// with the text, so a tall terminal keeps a long dictation in view.
     var rows: Int {
         switch self {
-        case .claude: return 30
+        case .claude, .codex: return 30
         case .gemini: return 200
         }
     }
@@ -213,6 +224,10 @@ let transcriptURL = dataDir.appendingPathComponent("transcript.txt")
 let settingsURL = dataDir.appendingPathComponent("settings.json")
 /// The "editor" that takes the text out of the Antigravity CLI's prompt box.
 let captureURL = dataDir.appendingPathComponent("capture-prompt.sh")
+/// The clip that is handed to Codex. Deleted as soon as it has been read.
+let clipURL = dataDir.appendingPathComponent("clip.m4a")
+/// The same sound without compression, read while the recording still runs.
+let growingClipURL = dataDir.appendingPathComponent("clip.wav")
 let logURL = dataDir.appendingPathComponent("helper.log")
 
 /// Appends one line to the helper log. Transcripts are never logged.
@@ -499,6 +514,8 @@ enum SessionState: Equatable {
     case starting
     case notInstalled
     case notSignedIn(String)
+    /// The installed version is too old for this app.
+    case outdated
     case needsTrust
     case ready
     case recording
@@ -525,6 +542,9 @@ final class VoiceSession {
     /// Called on the main queue while recording, each time the words the tool
     /// shows in its input box change. The text is everything heard so far.
     var onLiveText: ((String) -> Void)?
+    /// Whether live words would be used now. With Codex each phrase costs a
+    /// request, so none is made for words that nobody types.
+    var wantsLiveText: () -> Bool = { false }
     /// What the input box showed just before `submitTyped` pressed Enter.
     private(set) var promptRead: String?
 
@@ -554,7 +574,8 @@ final class VoiceSession {
     /// belongs to an earlier, cancelled dictation and is ignored.
     private var stopSentAt = Date.distantPast
     /// The Antigravity CLI connects for about half a second first, and words
-    /// spoken in that time are lost. True once it says it is recording.
+    /// spoken in that time are lost. True once it says it is recording. With
+    /// Codex, true once the microphone delivers sound.
     private var sawRecording = false {
         didSet { if sawRecording && !oldValue { onListening?() } }
     }
@@ -562,6 +583,10 @@ final class VoiceSession {
     var onListening: (() -> Void)?
     /// Whether words spoken now are heard. Claude Code listens from the start.
     var isListening: Bool { state == .recording && (provider == .claude || sawRecording) }
+    /// Used in place of the hidden terminal when the provider is Codex.
+    private var codex: CodexLine?
+    private var recorder: AVAudioRecorder?
+    private var growingRecorder: AVAudioRecorder?
     /// A start asked for while a short recording was still being cancelled.
     private var startQueued = false
 
@@ -611,8 +636,14 @@ final class VoiceSession {
                     self.state = .notInstalled
                 case .notSignedIn(let reason):
                     self.state = .notSignedIn(reason)
+                case .outdated:
+                    self.state = .outdated
                 case .ok(let tool):
                     self.toolPath = tool
+                    if provider == .codex {
+                        self.startCodex(tool)
+                        return
+                    }
                     self.spawn(tool)
                     guard self.pid > 0 else { return }
                     self.startedAt = Date()
@@ -674,6 +705,7 @@ final class VoiceSession {
         case ok(String)
         case notInstalled
         case notSignedIn(String)
+        case outdated
     }
 
     /// Checks that the tool is installed and signed in with a subscription.
@@ -687,6 +719,8 @@ final class VoiceSession {
             let answer = runTool(tool, ["login", "--status"], timeout: 20, withErrors: true) ?? ""
             return answer.lowercased().contains("not signed in")
                 ? .notSignedIn("The Antigravity CLI is not signed in.") : .ok(tool)
+        case .codex:
+            return checkCodex(tool)
         }
     }
 
@@ -703,6 +737,17 @@ final class VoiceSession {
             return .notSignedIn("Claude Code is signed in with \"\(method)\", but voice dictation needs a Claude subscription sign-in.")
         }
         return .ok(claude)
+    }
+
+    private static func checkCodex(_ codex: String) -> Preflight {
+        let status = (runTool(codex, ["login", "status"], timeout: 20, withErrors: true) ?? "").lowercased()
+        if status.contains("not logged in") { return .notSignedIn("The Codex CLI is not signed in.") }
+        if status.contains("api key") {
+            return .notSignedIn("The Codex CLI is signed in with an API key, but this needs a ChatGPT sign-in.")
+        }
+        // Versions before 0.180 cannot transcribe. No answer: let the session try anyway.
+        let features = runTool(codex, ["features", "list"], timeout: 20) ?? ""
+        return features.isEmpty || features.contains(CodexLine.feature) ? .ok(codex) : .outdated
     }
 
     private static func find(_ command: String) -> String? {
@@ -770,6 +815,8 @@ final class VoiceSession {
             let editor = "'" + captureURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
             env["EDITOR"] = editor
             env["VISUAL"] = editor
+        case .codex:
+            return  // Runs without a terminal, see `startCodex`.
         }
 
         // Everything the child needs is allocated before forking.
@@ -813,6 +860,9 @@ final class VoiceSession {
         readSource?.cancel()
         readSource = nil
         master = -1
+        codex?.stop()
+        codex = nil
+        dropClip()
         let child = pid
         pid = 0
         if child > 0 {
@@ -884,6 +934,8 @@ final class VoiceSession {
             guard !terminal.cursorHidden, let box = terminal.geminiBox(), box.status == .recording else { return }
             sawRecording = true
             text = box.text
+        case .codex:
+            return  // Its live words come from `followSpeech`.
         }
         guard text != liveText else { return }
         liveText = text
@@ -947,6 +999,7 @@ final class VoiceSession {
         switch provider {
         case .claude: return screenText.contains("❯")
         case .gemini: return terminal.geminiBox() != nil
+        case .codex: return false
         }
     }
 
@@ -974,6 +1027,10 @@ final class VoiceSession {
         liveText = ""
         sawRecording = false
         state = .recording
+        if provider == .codex {
+            recordClip()
+            return
+        }
         // Every moment counts here, so an empty box is not cleared first.
         if provider == .gemini, terminal.geminiBox()?.text == "" {
             recordingStartedAt = Date()
@@ -990,6 +1047,7 @@ final class VoiceSession {
         switch provider {
         case .claude: watchForSelfStop()
         case .gemini: watchGeminiRecording()
+        case .codex: break
         }
     }
 
@@ -1054,13 +1112,24 @@ final class VoiceSession {
         }
         guard state == .recording else { return true }
         let length = Date().timeIntervalSince(recordingStartedAt)
-        if length < minRecording || (provider == .gemini && !sawRecording) {
+        if length < minRecording || (provider != .claude && !sawRecording) {
             cancelRecording()
             return false
         }
         state = .transcribing
+        codex?.closePhrases()
         // Long dictations take longer to transcribe, so the waits grow with the length.
         let timeout = min(60, 8 + length / 10)
+        if provider == .codex {
+            // The last word may still be on its way through the microphone.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard self.state == .transcribing else { return }
+                self.recorder?.stop()
+                self.recorder = nil
+                self.transcribeClip()
+            }
+            return true
+        }
         // Only Claude Code submits by itself, and only three words or more.
         let enterFallback = provider == .claude ? min(15, 3 + length / 20) : nil
         sendStop(key: provider.recordKey) {
@@ -1075,6 +1144,11 @@ final class VoiceSession {
         guard state == .recording else { return }
         log("recording too short; cancelling")
         state = .cancelling
+        if provider == .codex {
+            dropClip()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.readyAfterCancel() }
+            return
+        }
         // Esc makes the Antigravity CLI throw the recording away.
         sendStop(key: provider == .gemini ? "\u{1B}" : provider.recordKey) {
             // Claude Code drops a near-silent recording at once, but ignores a new
@@ -1086,13 +1160,18 @@ final class VoiceSession {
                 guard self.state == .cancelling else { return }
                 self.clearInput()
                 try? fm.removeItem(at: transcriptURL)
-                if self.startQueued {
-                    self.startQueued = false
-                    self.startRecording()
-                } else {
-                    self.state = .ready
-                }
+                self.readyAfterCancel()
             }
+        }
+    }
+
+    private func readyAfterCancel() {
+        guard state == .cancelling else { return }
+        if startQueued {
+            startQueued = false
+            startRecording()
+        } else {
+            state = .ready
         }
     }
 
@@ -1110,6 +1189,27 @@ final class VoiceSession {
     /// Types text in place of speech. Used by the self-test only.
     func submitTyped(_ text: String) {
         guard state == .ready else { return }
+        if provider == .codex {
+            state = .transcribing
+            // Nothing can be typed there, so the text is spoken into a clip.
+            liveText = ""
+            DispatchQueue.global().async {
+                _ = Self.runTool("/usr/bin/say", ["-o", clipURL.path, text], timeout: 60)
+                _ = Self.runTool("/usr/bin/say", ["-o", growingClipURL.path, "--data-format=LEI16@16000", text], timeout: 60)
+                DispatchQueue.main.async {
+                    // The phrases go out first, then the whole clip, as when recording.
+                    self.state = .recording
+                    self.followSpeech()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                        guard self.state == .recording else { return }
+                        self.state = .transcribing
+                        self.codex?.closePhrases()
+                        self.transcribeClip()
+                    }
+                }
+            }
+            return
+        }
         try? fm.removeItem(at: transcriptURL)
         clearInput()
         state = .transcribing
@@ -1127,6 +1227,8 @@ final class VoiceSession {
                 self.write("\r")
             case .gemini:
                 self.promptRead = self.terminal.geminiBox()?.text  // awaitTranscript takes it out.
+            case .codex:
+                break
             }
             self.stopSentAt = Date()
             self.awaitTranscript(enterFallback: nil, timeout: 10)
@@ -1190,7 +1292,7 @@ final class VoiceSession {
         case .claude:
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             return json?["prompt"] as? String ?? ""
-        case .gemini:
+        case .gemini, .codex:
             return String(decoding: data, as: UTF8.self)
         }
     }
@@ -1204,6 +1306,662 @@ final class VoiceSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             self.clearInput()
             if self.state == .transcribing { self.state = .ready }
+        }
+    }
+
+    // MARK: Codex
+
+    private func startCodex(_ tool: String) {
+        let line = CodexLine()
+        codex = line
+        line.onReady = { [weak self, weak line] in
+            guard let self, self.codex === line else { return }
+            self.reachedReady = true
+            if self.state == .starting || self.state == .transcribing { self.state = .ready }
+        }
+        line.onExit = { [weak self, weak line] in
+            guard let self, self.codex === line else { return }
+            if self.state == .transcribing { self.onTranscript?(nil) }
+            self.processExited()
+        }
+        guard line.start(tool) else {
+            state = .failed("Could not start \(provider.toolName)")
+            return
+        }
+        let current = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+            guard current == self.generation, self.state == .starting else { return }
+            self.terminateProcess()
+            self.state = .failed("\(self.provider.toolName) did not become ready")
+        }
+    }
+
+    /// Records the default microphone into `clipURL`: AAC, one channel, 16 kHz,
+    /// which is about 4 KB per second, so a long dictation still uploads fast.
+    private func recordClip() {
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000,
+                                       AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
+        recordingStartedAt = Date()
+        guard let recorder = try? AVAudioRecorder(url: clipURL, settings: settings), recorder.record() else {
+            log("the microphone could not be opened")
+            dropClip()
+            state = .ready
+            onNotice?("The microphone could not be opened")
+            return
+        }
+        self.recorder = recorder
+        if wantsLiveText() {
+            // Without this second file only the live words are missing.
+            growingRecorder = try? AVAudioRecorder(url: growingClipURL, settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: PhraseCutter.rate, AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false])
+            if growingRecorder?.record() != true { log("no live words: the second recording did not start") }
+        }
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] timer in
+            guard let self, self.state == .recording, let recorder = self.recorder else {
+                timer.invalidate()
+                return
+            }
+            guard recorder.currentTime > 0 else { return }
+            timer.invalidate()
+            self.recordingStartedAt = Date()
+            self.sawRecording = true
+            if self.growingRecorder != nil { self.followSpeech() }
+        }
+    }
+
+    /// Reads the growing recording and hands each phrase to Codex, about once a
+    /// second while it grows and once more when it is finished. The words that
+    /// come back are a first guess: Codex hears a phrase without its neighbours. The text of the whole clip puts them right at the end.
+    private func followSpeech() {
+        guard let codex else { return }
+        var cutter = PhraseCutter()
+        var file: FileHandle?
+        var phrase = 0
+        var sent = 0
+        var words = LiveWords()
+        codex.openPhrases { [weak self] text, phrase, finished in
+            guard let self, self.state == .recording,
+                  words.hear(text, phrase: phrase, finished: finished) else { return }
+            self.liveText = words.text
+            self.onLiveText?(self.liveText)
+        }
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self, self.state == .recording, self.wantsLiveText(), !words.isForeign else {
+                timer.invalidate()
+                log("live words: \(sent) requests, \(words.answers) answers, \(words.foreign) phrases in another script, "
+                    + cutter.loudness)
+                self?.dropGrowingClip()
+                return
+            }
+            if file == nil { file = PhraseCutter.openSound(growingClipURL) }
+            guard let data = try? file?.readToEnd() else { return }
+            for sound in cutter.add(data) {
+                codex.transcribePhrase(sound, number: phrase, finished: true)
+                phrase += 1
+                sent += 1
+            }
+            if codex.hasRoomForPhrase, let sound = cutter.unfinished() {
+                codex.transcribePhrase(sound, number: phrase, finished: false)
+                sent += 1
+            }
+        }
+    }
+
+    private func dropGrowingClip() {
+        codex?.closePhrases()
+        growingRecorder?.stop()
+        growingRecorder = nil
+        try? fm.removeItem(at: growingClipURL)
+    }
+
+    private func dropClip() {
+        dropGrowingClip()
+        recorder?.stop()
+        recorder = nil
+        try? fm.removeItem(at: clipURL)
+    }
+
+    /// Hands the clip to Codex. `CodexLine.onReady` ends the transcribing state.
+    private func transcribeClip() {
+        let started = Date()
+        let clip = try? Data(contentsOf: clipURL)
+        dropClip()
+        guard let codex, let clip else {
+            onTranscript?(nil)
+            state = .ready
+            return
+        }
+        codex.transcribe(clip) { [weak self] text in
+            guard let self, self.state == .transcribing else { return }
+            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                log("Codex returned no transcript")
+                self.onNotice?("Codex could not transcribe this. Try again")
+                return
+            }
+            log("captured \(text.count) characters after \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+            self.onTranscript?(text.isEmpty ? nil : text)
+        }
+    }
+}
+
+/// Cuts a recording into phrases at the speaker's pauses while it still runs.
+struct PhraseCutter {
+    static let rate = 16000
+    /// The loudness is judged in steps of 20 ms, each this many bytes long.
+    private static let stepBytes = rate / 50 * 2
+    /// A pause this long ends a phrase: 0.4 seconds.
+    private static let pause = 20
+    /// Shorter phrases are kept until more is said: a word or two alone is
+    /// often heard wrong, even in the wrong language. A second and a half.
+    private static let shortest = 75
+    /// Without any pause, a phrase is cut at a quiet moment after 6 seconds.
+    private static let longest = 300
+    /// An unfinished phrase is worth hearing again after this much more: 0.8 seconds.
+    private static let growth = 40
+    /// Less speech than this (0.3 seconds) is taken for a noise.
+    private static let leastSpeech = 15
+
+    /// The sound of the current phrase, and the loudness of its steps in decibels.
+    private var sound = Data()
+    private var levels: [Double] = []
+    /// The loudness of the last 30 seconds, to tell speech from the room.
+    private var recent: [Double] = []
+    private var started = false
+    /// The length of the unfinished phrase when it was last handed out.
+    private var shown = 0
+
+    /// The loudness of the room and of the loudest sounds, for the log.
+    var loudness: String {
+        let sorted = recent.sorted()
+        guard !sorted.isEmpty else { return "no sound" }
+        return "room \(Int(sorted[sorted.count / 20])) dB, loudest \(Int(sorted[sorted.count * 95 / 100])) dB"
+    }
+
+    /// Takes in new sound (16-bit samples) and returns the phrases that are
+    /// finished now, each as a WAV file.
+    mutating func add(_ data: Data) -> [Data] {
+        sound += data
+        var phrases: [Data] = []
+        while (levels.count + 1) * Self.stepBytes <= sound.count {
+            let start = sound.startIndex + levels.count * Self.stepBytes
+            let level = Self.level(sound[start..<(start + Self.stepBytes)])
+            levels.append(level)
+            // A microphone may deliver pure silence for a moment when it starts.
+            if started { recent.append(level) } else { started = levels.count >= 10 }
+            if recent.count > 1500 { recent.removeFirst() }
+            // Once every 0.1 seconds is enough.
+            guard levels.count % 5 == 0, levels.count >= Self.shortest else { continue }
+            if let phrase = cut() { phrases.append(phrase) }
+        }
+        return phrases
+    }
+
+    /// Takes the finished phrase off the front, if there is one.
+    private mutating func cut() -> Data? {
+        let speech = self.speech()
+        let quiet = levels.count - 1 - (speech.last ?? -1)
+        let end: Int
+        let length = (speech.last ?? 0) - (speech.first ?? 0)
+        if speech.count >= Self.leastSpeech, length >= Self.shortest, quiet >= Self.pause {
+            end = levels.count - quiet / 2
+        } else if levels.count >= Self.longest {
+            // The quietest 0.1 seconds of the last 2 seconds.
+            let starts = (levels.count - 100)..<(levels.count - 4)
+            end = 2 + starts.min { levels[$0..<($0 + 5)].reduce(0, +) < levels[$1..<($1 + 5)].reduce(0, +) }!
+        } else {
+            return nil
+        }
+        defer {
+            sound = Data(sound.dropFirst(end * Self.stepBytes))
+            levels.removeFirst(end)
+            shown = 0
+        }
+        guard let first = speech.first, first < end, speech.count >= Self.leastSpeech else { return nil }
+        return file(from: first, to: end)
+    }
+
+    /// The phrase as far as it is spoken, when enough was added since the last time.
+    mutating func unfinished() -> Data? {
+        guard levels.count - shown >= Self.growth else { return nil }
+        let speech = self.speech()
+        guard let first = speech.first, let last = speech.last, last - first >= Self.growth,
+              last >= shown else { return nil }
+        shown = levels.count
+        return file(from: first, to: levels.count)
+    }
+
+    /// The steps of the current phrase that are louder than the room.
+    private func speech() -> [Int] {
+        guard !recent.isEmpty else { return [] }
+        // The quietest moments of the last half minute are the sound of the room.
+        let room = recent.sorted()[recent.count / 20]
+        let limit = max(room + 9, 30)
+        return levels.indices.filter { levels[$0] > limit }
+    }
+
+    /// Silence before the first word is left out, but for a fifth of a second.
+    private func file(from first: Int, to end: Int) -> Data {
+        let start = max(0, first - 10)
+        return Self.wav(sound.dropFirst(start * Self.stepBytes).prefix((end - start) * Self.stepBytes))
+    }
+
+    /// The loudness of 16-bit samples in decibels; 0 is silence, 90 the loudest.
+    private static func level(_ samples: Data) -> Double {
+        var sum = 0.0
+        samples.withUnsafeBytes { bytes in
+            for offset in stride(from: 0, to: bytes.count - 1, by: 2) {
+                let sample = Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self)))
+                sum += sample * sample
+            }
+        }
+        return 20 * log10((sum / Double(max(samples.count / 2, 1))).squareRoot() + 1)
+    }
+
+    /// A WAV file with these samples.
+    static func wav(_ samples: Data) -> Data {
+        var file = Data("RIFF".utf8)
+        func add<Number: FixedWidthInteger>(_ number: Number) {
+            withUnsafeBytes(of: number.littleEndian) { file.append(contentsOf: $0) }
+        }
+        add(UInt32(36 + samples.count))
+        file += Data("WAVEfmt ".utf8)
+        add(UInt32(16))
+        add(UInt16(1))  // plain samples
+        add(UInt16(1))  // one channel
+        add(UInt32(rate))
+        add(UInt32(rate * 2))
+        add(UInt16(2))
+        add(UInt16(16))
+        file += Data("data".utf8)
+        add(UInt32(samples.count))
+        return file + samples
+    }
+
+    /// Opens a WAV file that is still being written, at its first sample. Nil
+    /// while its header is not complete.
+    static func openSound(_ url: URL) -> FileHandle? {
+        guard let file = try? FileHandle(forReadingFrom: url), let head = try? file.read(upToCount: 65536),
+              let start = soundStart(in: head), (try? file.seek(toOffset: UInt64(start))) != nil else { return nil }
+        return file
+    }
+
+    /// Where the samples begin. macOS puts a block of padding before them.
+    static func soundStart(in head: Data) -> Int? {
+        let bytes = [UInt8](head)
+        var at = 12  // after "RIFF", the size and "WAVE"
+        while at + 8 <= bytes.count {
+            if bytes[at..<(at + 4)].elementsEqual("data".utf8) { return at + 8 }
+            let size = (0..<4).reduce(0) { $0 | Int(bytes[at + 4 + $1]) << (8 * $1) }
+            at += 8 + size + size % 2
+        }
+        return nil
+    }
+}
+
+/// Puts the live text together from phrases that are heard several times while
+/// they grow. Words are only ever added: with the dictation key held, typed
+/// words cannot be taken back. The text of the whole clip corrects them later.
+struct LiveWords {
+    private(set) var text = ""
+    /// The phrase that is being added to, and its words so far.
+    private var phrase = 0
+    private var said: [String] = []
+    /// `said` was taken over from the phrase before and may not belong here.
+    private var carried = false
+    /// What was heard of later phrases while this one is still on its way.
+    private var early: [Int: (words: String, finished: Bool)] = [:]
+    /// Answers with words, and finished phrases in another script, for the log.
+    private(set) var answers = 0
+    private(set) var foreign = 0
+    /// Two phrases in another script and none in Latin letters: the speaker uses
+    /// a language that is not typed live.
+    var isForeign: Bool { text.isEmpty && foreign >= 2 }
+
+    /// Returns whether `text` has new words.
+    mutating func hear(_ words: String, phrase number: Int, finished: Bool) -> Bool {
+        guard number == phrase else {
+            if number > phrase, early[number]?.finished != true { early[number] = (words, finished) }
+            return false
+        }
+        let before = text
+        add(words, finished: finished)
+        if finished {
+            phrase += 1
+            // A phrase without a pause is cut a little before its end. The
+            // words said after the cut are heard again in the next phrase.
+            let count = words.split(whereSeparator: \.isWhitespace).count
+            said = count > 0 ? Array(said.dropFirst(count)) : []
+            carried = !said.isEmpty
+            if let next = early.removeValue(forKey: phrase) {
+                _ = hear(next.words, phrase: phrase, finished: next.finished)
+            }
+        }
+        return text != before
+    }
+
+    private mutating func add(_ words: String, finished: Bool) {
+        if !words.isEmpty { answers += 1 }
+        // A phrase alone is sometimes taken for another language, and one such
+        // phrase must not end the live typing. The final text has it right.
+        if Translator.needsTranslation(words) {
+            if finished { foreign += 1 }
+            return
+        }
+        let heard = words.split(whereSeparator: \.isWhitespace).map(String.init)
+        func plain(_ word: String) -> String { word.lowercased().filter { $0.isLetter || $0.isNumber } }
+        // Go on after the last word said. It can have moved a little, when a
+        // word before it is now heard as two.
+        if carried && !finished && heard.count <= said.count { return }
+        var next = said.count
+        if let last = said.last.map(plain),
+           let shift = [0, -1, 1, -2, 2].first(where: {
+               heard.indices.contains(said.count - 1 + $0) && plain(heard[said.count - 1 + $0]) == last
+           }) {
+            next += shift
+        } else if carried {
+            said = []
+            next = 0
+        }
+        carried = false
+        // The newest word may be cut off in the middle.
+        let sure = finished ? heard.count : heard.count - 1
+        guard next < sure else { return }
+        let new = Array(heard[next..<sure])
+        said += new
+        text += (text.isEmpty ? "" : " ") + new.joined(separator: " ")
+    }
+}
+
+/// Speech to text through a hidden `codex app-server`, which speaks JSON-RPC,
+/// one message per line, on stdin and stdout.
+///
+/// Codex has no dictation command. But with the feature below switched on, it
+/// transcribes every audio clip that is added to a thread, on the user's
+/// ChatGPT sign-in, and keeps the words next to the clip in the thread's file.
+/// So each dictation adds one clip to a new thread, reads the words from the
+/// file and deletes the thread. No turn is started, so no model is asked anything.
+/// The phrases for the live words go into threads of their own, so that a phrase
+/// still on its way never holds up the whole clip.
+///
+/// The feature is marked "under development" in Codex. It exists so that Codex's
+/// approval reviewer can read what was said, and a later version may drop it.
+/// All methods and callbacks run on the main queue.
+final class CodexLine {
+    static let feature = "guardian_audio_transcription"
+
+    /// Called when a clip can be handed over: after the start, and again after each clip.
+    var onReady: (() -> Void)?
+    var onExit: (() -> Void)?
+
+    private let process = Process()
+    private let input = Pipe()
+    private let writes = DispatchQueue(label: "codex-writes")
+    private var received = Data()
+    private var lastID = 0
+    private var waiting: [Int: ([String: Any]?) -> Void] = [:]
+    private var thread: (id: String, file: URL)?
+    /// Settings for each thread that keep the user's MCP servers from starting.
+    private var threadConfig: [String: Any] = [:]
+    /// The phrases of one recording: those not sent yet, and the threads they go
+    /// into. A thread takes one phrase at a time. It is used again, because the
+    /// first phrase in a new thread takes about half a second longer.
+    private final class Phrases {
+        struct Phrase {
+            let sound: Data
+            let number: Int
+            let finished: Bool
+        }
+        final class Lane {
+            let thread: (id: String, file: URL)
+            var uses = 0
+            init(thread: (id: String, file: URL)) { self.thread = thread }
+        }
+        let heard: (String, Int, Bool) -> Void
+        var waiting: [Phrase] = []
+        var idle: [Lane] = []
+        init(heard: @escaping (String, Int, Bool) -> Void) { self.heard = heard }
+    }
+    /// How many phrases are transcribed at the same time.
+    private static let lanes = 3
+    /// A thread keeps all its sound in one file, so it is not used for ever.
+    private static let laneUses = 25
+    private var phrases: Phrases?
+    /// Names the threads that hold sound, one per line, so that they can still be
+    /// deleted by the next start if this app is killed before it is done.
+    private let leftoverURL = dataDir.appendingPathComponent("codex-thread")
+
+    func start(_ tool: String) -> Bool {
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = ["--disable", "hooks", "--disable", "plugins", "--disable", "apps",
+                             "--enable", Self.feature, "app-server"]
+        process.currentDirectoryURL = sessionDir
+        process.environment = VoiceSession.childEnvironment(
+            extraPath: URL(fileURLWithPath: tool).deletingLastPathComponent().path)
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        // Writing to a process that has just ended must not end this app too.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            DispatchQueue.main.async { self?.receive(data) }
+        }
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.onExit?() }
+        }
+        guard (try? process.run()) != nil else { return false }
+        log("started codex pid \(process.processIdentifier)")
+
+        call("initialize", ["clientInfo": ["name": "voicehitch", "version": Updates.currentVersion],
+                            "capabilities": ["experimentalApi": true]]) { _ in
+            self.send(["method": "initialized"])
+            self.leftovers.forEach(self.delete)
+            // Only the names of the servers are used.
+            self.call("config/read", ["includeLayers": false]) { result in
+                let config = result?["config"] as? [String: Any]
+                self.threadConfig = Self.withoutServers(config?["mcp_servers"] as? [String: Any] ?? [:])
+                self.openThread()
+            }
+        }
+        return true
+    }
+
+    func stop() {
+        onReady = nil
+        onExit = nil
+        if process.isRunning { process.terminate() }
+    }
+
+    /// Calls `done` with the words, an empty text for silence, or nil if it failed.
+    func transcribe(_ clip: Data, done: @escaping (String?) -> Void) {
+        guard let thread else {
+            done(nil)
+            return
+        }
+        self.thread = nil
+        inject(clip, type: "audio/mp4", into: thread) { text in
+            done(text)
+            self.delete(thread.id)
+            self.openThread()
+        }
+    }
+
+    /// Gets ready for the phrases of a new recording. `heard` gets the words of
+    /// each phrase, its number and whether it was finished, in the order the
+    /// answers arrive.
+    func openPhrases(heard: @escaping (String, Int, Bool) -> Void) {
+        closePhrases()
+        let phrases = Phrases(heard: heard)
+        self.phrases = phrases
+        for _ in 0..<Self.lanes { openLane(for: phrases) }
+    }
+
+    /// Whether a phrase would be sent at once. An unfinished one is not worth a wait.
+    var hasRoomForPhrase: Bool { phrases.map { $0.waiting.isEmpty && !$0.idle.isEmpty } ?? false }
+
+    func transcribePhrase(_ sound: Data, number: Int, finished: Bool) {
+        guard let phrases else { return }
+        phrases.waiting.append(Phrases.Phrase(sound: sound, number: number, finished: finished))
+        sendPhrases(of: phrases)
+    }
+
+    /// The recording is over: words still on their way are not reported any more.
+    func closePhrases() {
+        guard let phrases else { return }
+        self.phrases = nil
+        sendPhrases(of: phrases)
+    }
+
+    private func openLane(for phrases: Phrases) {
+        startThread { thread in
+            // Without a thread there are only fewer live words.
+            if let thread { phrases.idle.append(Phrases.Lane(thread: thread)) }
+            self.sendPhrases(of: phrases)
+        }
+    }
+
+    /// Sends waiting phrases as far as there are idle threads. After the end of
+    /// the recording it deletes the threads instead.
+    private func sendPhrases(of phrases: Phrases) {
+        guard phrases === self.phrases else {
+            phrases.idle.forEach { delete($0.thread.id) }
+            phrases.idle = []
+            return
+        }
+        while !phrases.waiting.isEmpty, !phrases.idle.isEmpty {
+            let phrase = phrases.waiting.removeFirst()
+            let lane = phrases.idle.removeFirst()
+            lane.uses += 1
+                inject(phrase.sound, type: "audio/wav", into: lane.thread) { text in
+                    if phrases === self.phrases {
+                    phrases.heard(text ?? "", phrase.number, phrase.finished)
+                }
+                if lane.uses < Self.laneUses || phrases !== self.phrases {
+                    phrases.idle.append(lane)
+                } else {
+                    self.delete(lane.thread.id)
+                    self.openLane(for: phrases)
+                }
+                self.sendPhrases(of: phrases)
+            }
+        }
+    }
+
+    /// Adds sound to a thread and reads the words that Codex puts next to it.
+    private func inject(_ sound: Data, type: String, into thread: (id: String, file: URL),
+                        done: @escaping (String?) -> Void) {
+        if !leftovers.contains(thread.id) { leftovers.append(thread.id) }
+        let audio = ["type": "input_audio", "audio_url": "data:\(type);base64,\(sound.base64EncodedString())"]
+        let item: [String: Any] = ["type": "message", "role": "user", "content": [audio]]
+        // Codex itself gives up on a transcription after 30 seconds.
+        call("thread/inject_items", ["threadId": thread.id, "items": [item]], timeout: 45) { result in
+            done(result == nil ? nil : (try? Data(contentsOf: thread.file)).flatMap(Self.transcript))
+        }
+    }
+
+    private func openThread() {
+        startThread { thread in
+            guard let thread else {
+                log("codex did not open a thread")
+                self.process.terminate()
+                return
+            }
+            self.thread = thread
+            self.onReady?()
+        }
+    }
+
+    private func startThread(done: @escaping ((id: String, file: URL)?) -> Void) {
+        call("thread/start", ["cwd": sessionDir.path, "sandbox": "read-only", "approvalPolicy": "never",
+                              "config": threadConfig]) { result in
+            guard let thread = result?["thread"] as? [String: Any], let id = thread["id"] as? String,
+                  let path = thread["path"] as? String else {
+                done(nil)
+                return
+            }
+            done((id, URL(fileURLWithPath: path)))
+        }
+    }
+
+    private var leftovers: [String] {
+        get {
+            ((try? String(contentsOf: leftoverURL, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        set {
+            if newValue.isEmpty {
+                try? fm.removeItem(at: leftoverURL)
+            } else {
+                try? Data(newValue.joined(separator: "\n").utf8).write(to: leftoverURL, options: .atomic)
+            }
+        }
+    }
+
+    private func delete(_ id: String) {
+        call("thread/delete", ["threadId": id]) { result in
+            if result == nil { log("codex did not delete a used thread") }
+            // Kept until Codex answers, in case this app quits first.
+            self.leftovers.removeAll { $0 == id }
+        }
+    }
+
+    static func withoutServers(_ servers: [String: Any]) -> [String: Any] {
+        // A dot in a name would point at another setting.
+        let names = servers.keys.filter { !$0.contains(".") }
+        return Dictionary(uniqueKeysWithValues: names.map { ("mcp_servers.\($0).enabled", false) })
+    }
+
+    /// The words of the newest clip in a thread's file, which has one JSON object per line.
+    static func transcript(in file: Data) -> String? {
+        let key = Data("\"inline_audio_transcripts\"".utf8)
+        for line in file.split(separator: UInt8(ascii: "\n")).reversed() where line.range(of: key) != nil {
+            let json = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
+            let metadata = json?["metadata"] as? [String: Any]
+            guard let texts = metadata?["inline_audio_transcripts"] as? [Any] else { continue }
+            return texts.last as? String
+        }
+        return nil
+    }
+
+    // MARK: JSON-RPC
+
+    /// Calls `done` with the result, or nil after an error or `timeout` seconds.
+    private func call(_ method: String, _ params: [String: Any], timeout: TimeInterval = 20,
+                      done: @escaping ([String: Any]?) -> Void) {
+        lastID += 1
+        let id = lastID
+        waiting[id] = done
+        send(["id": id, "method": method, "params": params])
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let done = self?.waiting.removeValue(forKey: id) else { return }
+            log("codex did not answer \(method)")
+            done(nil)
+        }
+    }
+
+    private func send(_ message: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        let handle = input.fileHandleForWriting
+        writes.async { try? handle.write(contentsOf: data + Data("\n".utf8)) }
+    }
+
+    private func receive(_ data: Data) {
+        received += data
+        while let end = received.firstIndex(of: UInt8(ascii: "\n")) {
+            let line = Data(received[received.startIndex..<end])
+            received = Data(received[received.index(after: end)...])
+            // Everything without the number of an open call is a notification.
+            guard let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                  let id = json["id"] as? Int, json["method"] == nil,
+                  let done = waiting.removeValue(forKey: id) else { continue }
+            if let error = json["error"] as? [String: Any] {
+                log("codex error \(error["code"] ?? "")")
+            }
+            done(json["result"] as? [String: Any])
         }
     }
 }
@@ -1613,6 +2371,100 @@ func runLogicChecks() -> Bool {
     check("a failed call gives no answer",
           PolishCall.geminiAnswer(in: Data("{\"event\":\"result\",\"result\":{\"status\":\"ERROR\"}}".utf8), field: "text") == nil)
 
+    // The file of a Codex thread, and the output of a one-off Codex call.
+    func clip(_ transcripts: String) -> String {
+        "{\"type\":\"response_item\",\"metadata\":{\"inline_audio_transcripts\":\(transcripts)}}\n"
+    }
+    func heard(_ file: String) -> String? { CodexLine.transcript(in: Data(file.utf8)) }
+    check("the words are read from a Codex thread", heard("{\"type\":\"session_meta\"}\n" + clip("[\"Hi there.\"]")) == "Hi there.")
+    check("the newest clip counts", heard(clip("[\"one\"]") + clip("[\"two\"]")) == "two")
+    check("silence is an empty text", heard(clip("[\"\"]")) == "")
+    check("a failed transcription is not silence", heard(clip("[null]")) == nil)
+    check("a thread without a clip has no words", heard("{\"type\":\"session_meta\"}\n") == nil)
+    check("MCP servers are switched off by name",
+          CodexLine.withoutServers(["a-b": [:], "c.d": [:]]) as? [String: Bool] == ["mcp_servers.a-b.enabled": false])
+    let codexEvents = """
+        {"type":"turn.started"}
+        {"type":"item.completed","item":{"type":"agent_message","text":"{\\"text\\":\\" Check it. \\"}"}}
+        {"type":"turn.completed"}
+        """
+    // The phrase cutter, with a hum as speech and near-silence as pauses.
+    func sound(_ seconds: Double, _ height: Double) -> Data {
+        var data = Data()
+        for index in 0..<Int(seconds * Double(PhraseCutter.rate)) {
+            let sample = Int16(height * sin(Double(index) * 0.1)).littleEndian
+            withUnsafeBytes(of: sample) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+    func phraseLengths(_ sounds: [(seconds: Double, height: Double)]) -> [Double] {
+        var cutter = PhraseCutter()
+        let whole = sounds.reduce(Data()) { $0 + sound($1.seconds, $1.height) }
+        // In uneven pieces, as they come from a growing file.
+        return stride(from: 0, to: whole.count, by: 3334).flatMap { cutter.add(whole[$0..<min($0 + 3334, whole.count)]) }
+            .map { Double($0.count - 44) / Double(PhraseCutter.rate * 2) }
+    }
+    func near(_ lengths: [Double], _ wanted: [Double]) -> Bool {
+        lengths.count == wanted.count && zip(lengths, wanted).allSatisfy { abs($0 - $1) < 0.2 }
+    }
+    let talk = 3000.0, hush = 5.0
+    check("a pause ends a phrase", near(phraseLengths([(0.5, hush), (3, talk), (0.8, hush), (2, talk)]), [3.4]))
+    check("a short breath does not", phraseLengths([(0.5, hush), (3, talk), (0.3, hush), (2, talk)]).isEmpty)
+    check("a word alone waits for more", near(phraseLengths([(0.4, hush), (0.6, talk), (0.6, hush), (2, talk), (0.7, hush)]), [3.65]))
+    check("silence is not a phrase", phraseLengths([(30, hush)]).isEmpty)
+    check("a steady noise is not a phrase", phraseLengths([(30, 300)]).isEmpty)
+    check("a knock in silence is not a phrase", phraseLengths([(4, hush), (0.1, talk), (20, hush)]).isEmpty)
+    let unbroken = phraseLengths([(1, hush), (4.3, talk), (0.1, 200), (7, talk)])
+    check("speech without a pause is cut where it is quiet", unbroken.count == 2 && abs(unbroken[0] - 5) < 1.2)
+    var growing = PhraseCutter()
+    _ = growing.add(sound(0.5, hush) + sound(0.5, talk))
+    check("half a second of speech is not handed out yet", growing.unfinished() == nil)
+    _ = growing.add(sound(0.6, talk))
+    check("a second of speech is", growing.unfinished().map { near([Double($0.count) / 32000], [1.3]) } == true)
+    check("but only once", growing.unfinished() == nil)
+    _ = growing.add(sound(0.3, hush))
+    check("nor again for a little more", growing.unfinished() == nil)
+
+    // The live text, put together from phrases that grow.
+    func live(_ heard: [(words: String, phrase: Int, finished: Bool)]) -> String {
+        var words = LiveWords()
+        for one in heard { _ = words.hear(one.words, phrase: one.phrase, finished: one.finished) }
+        return words.text
+    }
+    check("the newest word waits", live([("Please send the rep", 0, false)]) == "Please send the")
+    check("a longer hearing adds words", live([("Please send the.", 0, false), ("Please send the report to", 0, false)]) == "Please send the report")
+    check("a finished phrase adds its last word", live([("Please send the.", 0, false), ("Please send the report.", 0, true)]) == "Please send the report.")
+    check("an older hearing changes nothing", live([("a b c d", 0, false), ("a b c", 0, false)]) == "a b c")
+    check("the next phrase goes after it", live([("One two.", 0, true), ("Three four", 1, false)]) == "One two. Three")
+    check("one phrase in another script does not end the live text",
+          live([("किप्रिया आप", 0, true), ("Send the report.", 1, true)]) == "Send the report.")
+    var hindi = LiveWords()
+    _ = hindi.hear("मेरी मीटिंग", phrase: 0, finished: true)
+    check("one phrase in another script may be a mistake", !hindi.isForeign)
+    _ = hindi.hear("कल सुबह है", phrase: 1, finished: true)
+    check("two are another language", hindi.isForeign && hindi.text.isEmpty)
+    let recut: [(words: String, phrase: Int, finished: Bool)] = [("of traffic because the last ti", 0, false), ("of traffic.", 0, true)]
+    check("words after a cut are not said twice",
+          live(recut + [("Because the", 1, false), ("Because the last time we", 1, false)]) == "of traffic because the last time")
+    check("words that do not come again do not hide others",
+          live([("than two hundred ca", 0, false), ("than 200", 0, true), ("Calls in a", 1, false)]) == "than two hundred Calls in")
+    check("a phrase that comes early waits", live([("Three four.", 1, true), ("One two.", 0, true)]) == "One two. Three four.")
+    check("a failed phrase does not stop the next", live([("One", 0, false), ("", 0, true), ("Two.", 1, true)]) == "Two.")
+    check("a word heard as two does not repeat others",
+          live([("the login page still", 0, false), ("the log in page still fails now", 0, false)]) == "the login page still fails")
+    check("a first guess in another script is not used",
+          live([("किप्रिया आप", 0, false), ("Hi Priya, please send", 0, false)]) == "Hi Priya, please")
+
+    let wav = PhraseCutter.wav(sound(0.1, talk))
+    check("the samples of a WAV file are found", PhraseCutter.soundStart(in: wav) == 44)
+    let padded = wav[0..<36] + Data("FLLR".utf8) + Data([3, 0, 0, 0, 9, 9, 9, 0]) + wav[36...]
+    check("also after padding", PhraseCutter.soundStart(in: Data(padded)) == 56)
+    check("an unfinished header has none", PhraseCutter.soundStart(in: wav.prefix(40)) == nil)
+
+    check("the answer is read from Codex", PolishCall.codexAnswer(in: Data(codexEvents.utf8), field: "text") == "Check it.")
+    check("a Codex call without a message gives no answer",
+          PolishCall.codexAnswer(in: Data("{\"type\":\"turn.failed\"}".utf8), field: "text") == nil)
+
     // The typing plan: how many characters to delete from the end of what was
     // typed, and what to type after that.
     func plan(_ typed: String, _ target: String, limit: Int? = 40) -> String {
@@ -2005,15 +2857,30 @@ func runSelfTest(provider: Provider, approveTrust: Bool) -> Never {
     // phrase after it checks that none of the long one is left behind.
     let long = (1...14).map { "Sentence number \($0) of a long dictation that wraps over several lines." }
         .joined(separator: " ")
-    let phrases = ["self test one", long, "second phrase here"]
+    let spoken = ["Good morning everyone.",
+                  "Please send the report to the design team by Friday, [[slnc 800]] and remind them that the review moved to Thursday afternoon. [[slnc 800]]",
+                  "The second phrase is here."]
+    let phrases = provider == .codex ? spoken : ["self test one", long, "second phrase here"]
+    // Codex hears the phrases, so only the words have to match, not the punctuation.
+    func words(_ text: String?) -> [Substring]? {
+        text?.lowercased().split { !$0.isLetter && !$0.isNumber }
+    }
+    func unspoken(_ text: String) -> String { text.replacingOccurrences(of: "[[slnc 800]]", with: "") }
     var captured: [String?] = []
     // What the screen model read from the input box for each phrase.
     var read: [String?] = []
     let session = VoiceSession(provider: provider, voiceEnabled: false)
+    // The words of the second phrase, which has pauses, as they came in live.
+    var live = ""
+    session.wantsLiveText = { true }
+    session.onLiveText = { text in
+        print("live: \(text)")
+        if captured.count == 1 { live = text }
+    }
     session.onTranscript = { text in
         print("captured: \(text ?? "<nothing>")")
         captured.append(text)
-        if session.promptRead != text { print("read from the screen: \(session.promptRead ?? "<nothing>")") }
+        if provider != .codex, session.promptRead != text { print("read from the screen: \(session.promptRead ?? "<nothing>")") }
         read.append(session.promptRead)
     }
     session.onState = { state in
@@ -2030,7 +2897,9 @@ func runSelfTest(provider: Provider, approveTrust: Bool) -> Never {
             if captured.count < phrases.count {
                 session.submitTyped(phrases[captured.count])
             } else {
-                let passed = captured == phrases.map { Optional($0) } && read == captured
+                let passed = provider == .codex 
+                    ? captured.map(words) == phrases.map { words(unspoken($0)) } && words(live) == words(unspoken(phrases[1]))
+                    : captured == phrases.map { Optional($0) } && read == captured
                 print(passed ? "RESULT: PASS" : "RESULT: FAIL")
                 session.stop()
                 exit(passed ? 0 : 1)
@@ -2043,6 +2912,9 @@ func runSelfTest(provider: Provider, approveTrust: Bool) -> Never {
             exit(1)
         case .notSignedIn(let reason):
             print("RESULT: FAIL (\(reason))")
+            exit(1)
+        case .outdated:
+            print("RESULT: FAIL (\(provider.toolName) is too old)")
             exit(1)
         default:
             break
@@ -2320,6 +3192,8 @@ final class LiveTyper {
     /// The end step is typing out the rest of the final text.
     private var finishing = false
     private(set) var freeze = Freeze.none
+    /// Whether new words would still be typed.
+    var isLive: Bool { enabled && freeze == .none }
     /// What the end step did about parts inside the text, for the log.
     /// Numbers only, never dictated text.
     private(set) var endNote: String?
@@ -3032,7 +3906,8 @@ enum Rephraser {
 }
 
 /// One-off model call with a one-field JSON schema, shared by translation and
-/// rephrasing: Claude Haiku through `claude -p`, or Gemini through `agy`.
+/// rephrasing: Claude Haiku through `claude -p`, Gemini through `agy`, or the
+/// default model of `codex exec`.
 enum PolishCall {
     /// `agy` needs about 7 seconds just to start, so it gets more time.
     private static func timeout(_ provider: Provider) -> TimeInterval { provider == .claude ? 20 : 30 }
@@ -3064,6 +3939,22 @@ enum PolishCall {
             let line: [String: Any] = ["event": "user", "message": ["content": system + "\n\n" + message]]
             guard let data = try? JSONSerialization.data(withJSONObject: line) else { return nil }
             stdin = data + Data("\n".utf8)
+        case .codex:
+            // Takes the schema as a file, one per kind of call because two can run at once.
+            // OpenAI wants to be told that there are no other fields. The user's own settings
+            // are left out, nothing is saved, and without the shell tool it can run no command.
+            let schemaURL = dataDir.appendingPathComponent("schema-\(field).json")
+            guard var fields = (try? JSONSerialization.jsonObject(with: Data(schema.utf8))) as? [String: Any]
+            else { return nil }
+            fields["additionalProperties"] = false
+            guard let file = try? JSONSerialization.data(withJSONObject: fields, options: .sortedKeys),
+                  (try? file.write(to: schemaURL, options: .atomic)) != nil else { return nil }
+            process.arguments = ["exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                                 "--skip-git-repo-check", "--sandbox", "read-only"]
+                + ["hooks", "plugins", "apps", "memories", "shell_tool", "unified_exec"].flatMap { ["--disable", $0] }
+                + ["--effort", "low", "--web-search", "disabled",
+                   "--output-schema", schemaURL.path, "--json", "-"]
+            stdin = Data((system + "\n\n" + message).utf8)
         }
         process.currentDirectoryURL = sessionDir
         process.environment = VoiceSession.childEnvironment(
@@ -3085,6 +3976,7 @@ enum PolishCall {
         switch provider {
         case .claude: return claudeAnswer(in: data, field: field)
         case .gemini: return geminiAnswer(in: data, field: field)
+        case .codex: return codexAnswer(in: data, field: field)
         }
     }
 
@@ -3105,6 +3997,19 @@ enum PolishCall {
             return answer(in: result, field: field)
         }
         return nil
+    }
+
+    /// `codex exec --json` prints one JSON event per line; the last message is the answer.
+    static func codexAnswer(in data: Data, field: String) -> String? {
+        var text: String?
+        for line in data.split(separator: UInt8(ascii: "\n")) {
+            guard let json = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  let item = json["item"] as? [String: Any], item["type"] as? String == "agent_message" else { continue }
+            text = item["text"] as? String
+        }
+        guard let text, let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        else { return nil }
+        return answer(in: ["structured_output": object], field: field)
     }
 
     private static func answer(in result: [String: Any], field: String) -> String? {
@@ -3252,6 +4157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.onLiveText = { [weak self] text in
             guard let self else { return }
             self.typer?.update(text, held: self.heldKey)
+        }
+        session.wantsLiveText = { [weak self] in
+            guard let self, let typer = self.typer else { return false }
+            // While Right ⌘ is held nothing is typed.
+            return typer.isLive && !(self.mode == .holding && Settings.dictationKey == .rightCommand)
         }
         session.onNotice = { [weak self] message in
             self?.resultLine.title = "Last: \(message)"
@@ -3555,6 +4465,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (symbol, text, needsSetup) = ("exclamationmark.triangle", "\(session.provider.toolName) is not installed", true)
         case .notSignedIn:
             (symbol, text, needsSetup) = ("exclamationmark.triangle", "\(session.provider.toolName) needs a sign-in", true)
+        case .outdated:
+            (symbol, text, needsSetup) = ("exclamationmark.triangle", "\(session.provider.toolName) needs an update", true)
         case .stopped:
             (symbol, text) = ("mic.slash", "\(session.provider.label) session stopped")
         case .failed(let reason):
@@ -4133,6 +5045,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSPasteboard.general.setString(provider.signInCommand, forType: .string)
             }
             addOtherProvider()
+        case .outdated:
+            alert.messageText = "Update \(provider.toolName)"
+            alert.informativeText = "VoiceHitch needs version 0.180 or later of \(provider.toolName). "
+                + "Open Terminal, run this command, then choose Try Again:\n\n\(provider.command) update"
+            add("Try Again") { self.session.start() }
+            add("Copy Command") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(provider.command) update", forType: .string)
+            }
+            addOtherProvider()
         case .needsTrust:
             alert.messageText = "One-time setup"
             alert.informativeText = "\(provider.toolName) asks whether it may work in the folder it is started in. "
@@ -4199,8 +5121,8 @@ if CommandLine.arguments.contains("--fix-check") {
     runFixCheck()
 }
 if CommandLine.arguments.contains("--selftest") {
-    let gemini = CommandLine.arguments.contains("--gemini")
-    runSelfTest(provider: gemini ? .gemini : .claude, approveTrust: CommandLine.arguments.contains("--approve-trust"))
+    let provider = Provider.allCases.first { CommandLine.arguments.contains("--\($0.rawValue)") } ?? .claude
+    runSelfTest(provider: provider, approveTrust: CommandLine.arguments.contains("--approve-trust"))
 }
 if let flag = CommandLine.arguments.firstIndex(of: "--render-check"), CommandLine.arguments.count > flag + 1 {
     renderCheck(into: CommandLine.arguments[flag + 1])

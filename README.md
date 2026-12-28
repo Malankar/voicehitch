@@ -12,9 +12,10 @@ an AI tool you already have. You choose the provider in the menu:
 |---|---|---|
 | Claude | [Claude Code](https://claude.com/claude-code) (`claude`) | Claude subscription |
 | Gemini | [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`) | Google account |
+| ChatGPT | [Codex CLI](https://github.com/openai/codex) (`codex`), version 0.180 or later | ChatGPT account |
 
-It is a hobby project. It is not made by, or affiliated with, Anthropic or
-Google. Up to version 0.9.2 it was called ClaudeDictate.
+It is a hobby project. It is not made by, or affiliated with, Anthropic,
+Google or OpenAI. Up to version 0.9.2 it was called ClaudeDictate.
 
 ## How it works
 
@@ -31,21 +32,44 @@ program's voice dictation, and presses it again when you release Fn.
   the prompt in `$EDITOR`. That "editor" is a small script that saves the text
   to a file and empties the box.
 
-VoiceHitch reads the file and pastes the text at your cursor.
+VoiceHitch reads the file and pastes the text at your cursor. ChatGPT works
+differently, see below.
 
-While you speak, the tool draws the words it hears into its hidden input box.
+While you speak, Claude Code or the Antigravity CLI draws the words it hears into its hidden input box.
 VoiceHitch rebuilds that hidden screen from the terminal output and types each
 new word at your cursor, letter by letter, so the last step only has to add or
 fix what is still missing.
 
 Only the speech-to-text step runs. No agent runs and no prompt is sent to a
-model. Google may still limit how much you can dictate on your plan.
+model. Google and OpenAI may still limit how much you can dictate on your plan.
 
-### Why there is no Codex
+### ChatGPT
 
-Codex CLI has no dictation, and OpenAI has
-[no plans to add it](https://github.com/openai/codex/issues/46698). Its `/voice`
-is a spoken conversation in which the model answers back, not a transcript.
+Codex CLI has no dictation key, and OpenAI has
+[no plans to add one](https://github.com/openai/codex/issues/46698). But it can
+turn an audio clip into text. So with ChatGPT, VoiceHitch records the microphone
+itself and hands the finished clip to a hidden `codex app-server`:
+
+1. VoiceHitch adds the clip to a new, empty Codex thread.
+2. Codex transcribes the clip with your ChatGPT sign-in and saves the words in
+   the thread's file.
+3. VoiceHitch reads the words, deletes the thread and pastes the text.
+
+For the words you see while you speak, VoiceHitch cuts the recording into short
+phrases and hands over each phrase in the same way, in threads of their own,
+about once a second while it grows. The text of the finished clip then corrects
+those words.
+
+No turn is started, so no model is asked anything. Three things to know:
+
+- The words come a few at a time, one to two seconds after you say them.
+- Your speech is sent about four to six times, because each phrase is heard again
+  while it grows. We do not know how much OpenAI lets you dictate. To send your
+  speech only once, turn off "Type as you speak".
+- The Codex setting that does this, `guardian_audio_transcription`, is marked
+  "under development". OpenAI made it for Codex's own approval reviewer and may
+  change or remove it. VoiceHitch turns it on only for its own hidden session;
+  your Codex settings are not changed.
 
 ## Requirements
 
@@ -57,6 +81,8 @@ is a spoken conversation in which the model answers back, not a transcript.
   - Antigravity CLI with a Google account (`agy login`). Google supports
     dictation on personal accounts and on some Gemini Enterprise plans, not on
     Gemini Team or Workspace pay-as-you-go plans.
+  - Codex CLI 0.180 or later with a ChatGPT account (`codex login`). It does not
+    work with API-key sign-in. `codex update` gets the newest version.
 
 VoiceHitch checks this at launch and tells you what is missing.
 
@@ -82,6 +108,7 @@ uninstalling.
 2. Hold Fn. Wait for the red "Recording…" pill, then speak. The words are
    typed at your cursor as you speak. With Gemini the pill first says
    "Connecting…" for about half a second; words spoken then are not heard.
+   With ChatGPT the words come a few at a time, one to two seconds later.
 3. Release Fn. About a second later the text is complete.
 
 "Type as you speak" in the menu turns the live typing off; the text is then
@@ -168,9 +195,10 @@ English text. When dictation comes back in a non-Latin script (Hindi, Marathi,
 Tamil, Telugu and so on), the app asks a model to translate it, in a one-off
 call on your subscription, then pastes the English. With Claude that is Haiku
 through `claude -p` and adds about 2 to 3 seconds; with Gemini it goes through
-`agy` and adds about 10 seconds. The pill shows "Translating…" meanwhile. Dictation that is
+`agy` and adds about 10 seconds; with ChatGPT it goes through `codex exec` and
+adds about 5 seconds. The pill shows "Translating…" meanwhile. Dictation that is
 already in English letters is pasted at once, unchanged. If the translation
-fails or takes more than 20 seconds (30 with Gemini), the original text is
+fails or takes more than 20 seconds (30 with Gemini or ChatGPT), the original text is
 pasted.
 
 To get a polished version of what you said, tap Shift once while recording,
@@ -200,8 +228,8 @@ microphone.
 - With Claude, phrases under three words take about 3 seconds longer, because
   Claude Code only auto-submits three words or more. A recording stops by itself
   after 60 seconds of silence or 10 minutes.
-- Your audio goes to the provider you chose, Anthropic or Google, through your
-  own sign-in, exactly as it does when you dictate inside its tool.
+- Your audio goes to the provider you chose, Anthropic, Google or OpenAI,
+  through your own sign-in and its own tool.
 - VoiceHitch does not log transcripts, but Claude Code keeps submitted
   prompts in its local prompt history.
 - The hidden Claude session loads none of your Claude Code plugins, hooks or MCP
@@ -211,13 +239,18 @@ microphone.
 - The Antigravity CLI has no switch for leaving out your plugins, hooks and MCP
   servers, so the hidden Gemini session loads them. VoiceHitch never submits a
   prompt there, and it starts the session with every kind of tool denied.
+- The hidden Codex session loads none of your Codex plugins, hooks or MCP
+  servers. The recorded clip is deleted from VoiceHitch's folder as soon as it is
+  handed over, and the Codex threads that held it and its phrases are deleted after
+  each dictation.
 - The transcript is marked as transient on the clipboard, so clipboard
   managers that respect that marker do not keep it.
 - The app sees key presses only to notice the dictation keys. It does not
   record or store them.
 - It depends on the keys and screen text of Claude Code and the Antigravity CLI,
-  so an update of either can break it.
-- This uses both tools in a way their makers do not document. Check the terms
+  and on an unfinished setting of the Codex CLI, so an update of any of them can
+  break it.
+- This uses these tools in a way their makers do not document. Check the terms
   that apply to your plan ([Antigravity](https://antigravity.google/terms/))
   before relying on it or sharing it widely.
 - The data folder and the app's internal identifier still carry the old name,

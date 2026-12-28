@@ -23,6 +23,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>VoiceHitch records your voice while you hold the dictation hotkey, using the voice dictation of the provider you choose: Claude Code or Google's Antigravity CLI.</string>
+	<string>VoiceHitch records your voice while you hold the dictation hotkey, using the voice dictation of the provider you choose: Claude Code, Google's Antigravity CLI or OpenAI's Codex CLI.</string>
 </dict>
 </plist>

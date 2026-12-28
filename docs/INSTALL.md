@@ -5,7 +5,7 @@ All releases are on the [Releases page](https://github.com/Malankar/claude-dicta
 ### Before you start
 
 - A Mac with macOS 13 or later (Apple silicon or Intel).
-- One of these two tools, installed and signed in:
+- One of these three tools, installed and signed in:
 
   - [Claude Code](https://claude.com/claude-code) with your Claude subscription.
     Voice dictation does not work when it uses an API key.
@@ -19,6 +19,14 @@ All releases are on the [Releases page](https://github.com/Malankar/claude-dicta
 
     ```sh
     agy login
+    ```
+
+  - [Codex CLI](https://github.com/openai/codex) 0.180 or later with your ChatGPT
+    account, to use ChatGPT. An API key does not work.
+
+    ```sh
+    codex update
+    codex login
     ```
 
 ### macOS
