@@ -182,6 +182,12 @@ enum Settings {
         set { UserDefaults.standard.set(newValue?.rawValue, forKey: "handsFreeKey") }
     }
 
+    /// Listen for "Hey Jarvis" to start hands-free mode. Keeps the microphone on.
+    static var wakePhrase: Bool {
+        get { UserDefaults.standard.bool(forKey: "wakePhrase") }
+        set { UserDefaults.standard.set(newValue, forKey: "wakePhrase") }
+    }
+
     /// Translate dictation in other scripts (Devanagari, Tamil, …) into English.
     static var translateToEnglish: Bool {
         get { UserDefaults.standard.bool(forKey: "translateToEnglish") }
@@ -2061,13 +2067,18 @@ struct PauseWatch {
     /// It is thrown away when no word comes within this time.
     static let firstWord: TimeInterval = 5
 
+    /// The microphone also hears the sound that says "speak now".
+    static let startSound: TimeInterval = 0.7
+
     private let listeningSince: Date
     private var lastWord: Date?
     private var lost = false
 
     init(listeningSince: Date) { self.listeningSince = listeningSince }
 
-    mutating func wordHeard(at time: Date) { lastWord = time }
+    mutating func wordHeard(at time: Date) {
+        if time.timeIntervalSince(listeningSince) > Self.startSound { lastWord = time }
+    }
 
     /// Without the recogniser nobody knows when the words stop, so only the key
     /// and the time limit end the dictation.
@@ -3125,6 +3136,9 @@ func runLogicChecks() -> Bool {
     check("the recogniser is tried again after 1, 2, 4, 8 and 16 s, then given up",
           (1...6).map(WakeListener.retryDelay) == [1, 2, 4, 8, 16, nil])
 
+    watch = PauseWatch(listeningSince: t0)
+    watch.wordHeard(at: at(0.6))
+    check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(5.1)) == .heardNothing)
     /// Whether each of these loudness levels, 0.1 s apart, counts as speech.
     func loud(_ levels: [Double]) -> [Bool] {
         var room = RoomLevel()
@@ -4437,6 +4451,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var handsFreeStartedAt = Date()
     private var handsFreeTimer: Timer?
     private var pendingStart: DispatchWorkItem?
+    private var wakeItem: NSMenuItem!
+    private let wakeListener = WakeListener()
+    /// The current dictation was started with "Hey Jarvis", so a pause ends it.
+    private var startedByVoice = false
+    /// Set once the provider listens, in a dictation that was started by voice.
+    private var pauseWatch: PauseWatch?
+    private var pauseTimer: Timer?
+    private var heardNothing = false
+    private var screenLocked = false
+    private var asleep = false
     /// A lone tap of Shift during a recording marks it for rephrasing; a second tap unmarks it.
     private var rephraseNext = false
     private var shiftDownAt: Date?
@@ -4505,6 +4529,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         liveItem = NSMenuItem(title: "Type as you speak", action: #selector(toggleLiveTyping), keyEquivalent: "")
         liveItem.target = self
         liveItem.state = Settings.liveTyping ? .on : .off
+        wakeItem = NSMenuItem(title: "", action: #selector(toggleWakePhrase), keyEquivalent: "")
+        wakeItem.target = self
+        refreshWakeItem()
         copyItem = NSMenuItem(title: "Copy last transcript", action: #selector(copyLast), keyEquivalent: "")
         copyItem.target = self
         copyItem.isEnabled = false
@@ -4530,7 +4557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.target = self
             items.append(tip)
         }
-        items += [.separator(), providerItem, keyItem, handsFreeItem, micItem, translateItem, liveItem, copyItem, loginItem,
+        items += [.separator(), providerItem, keyItem, handsFreeItem, wakeItem, micItem, translateItem, liveItem, copyItem, loginItem,
                   .separator(), versionLine, updateItem, feedbackItem, .separator(), quit]
         for item in items { menu.addItem(item) }
         statusItem.menu = menu
@@ -4551,6 +4578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.resultLine.title = "Last: \(message)"
             self?.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 4)
         }
+        setUpWakePhrase()
         setUpLoginItem()
         refreshMicrophones()
         AudioInputs.onDefaultChange { [weak self] in self?.inputChanged() }
@@ -4761,6 +4789,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startHandsFree(_ key: DictationKey) {
+        startHandsFree(label: key.label, byVoice: false)
+    }
+
+    private func startHandsFree(label: String, byVoice: Bool) {
         guard microphoneAllowed() else { return }
         guard session.canBegin else {
             overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
@@ -4768,7 +4800,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         mode = .handsFree
-        handsFreeLabel = key.label
+        handsFreeLabel = label
+        startedByVoice = byVoice
         handsFreeStartedAt = Date()
         handsFreeTimer?.invalidate()
         handsFreeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -4789,6 +4822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handsFreeTimer?.invalidate()
         handsFreeTimer = nil
         mode = .idle
+        voiceDictationEnded()
         session.endRecording()
     }
 
@@ -4806,6 +4840,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: "Hey Jarvis"
+
+    private func setUpWakePhrase() {
+        wakeListener.onPhrase = { [weak self] in self?.wakePhraseHeard() }
+        wakeListener.onSpeech = { [weak self] in self?.pauseWatch?.wordHeard(at: Date()) }
+        wakeListener.onProblem = { [weak self] problem in
+            guard let self else { return }
+            self.pauseWatch?.recogniserLost()
+            Settings.wakePhrase = false
+            self.refreshWakeItem()
+            self.overlay.show(problem == .notAllowed
+                                ? "Allow VoiceHitch under Speech Recognition in Privacy & Security"
+                                : "\"Hey Jarvis\" stopped working. Turn it on again in the menu",
+                              color: .systemOrange, pulse: false, hideAfter: 5)
+        }
+        // Nobody dictates while the Mac is locked or asleep, so the microphone goes off.
+        let distributed = DistributedNotificationCenter.default()
+        let workspace = NSWorkspace.shared.notificationCenter
+        func observe(_ center: NotificationCenter, _ name: Notification.Name, _ change: @escaping (AppDelegate) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                change(self)
+                self.updateWakeListener()
+            }
+        }
+        observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.screenLocked = true }
+        observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.screenLocked = false }
+        observe(workspace, NSWorkspace.willSleepNotification) { $0.asleep = true }
+        observe(workspace, NSWorkspace.didWakeNotification) { $0.asleep = false }
+        updateWakeListener()
+    }
+
+    private func refreshWakeItem() {
+        let supported = WakeListener.isSupported
+        wakeItem.title = "Start with \"Hey Jarvis\"" + (supported ? "" : " (not available on this Mac)")
+        wakeItem.isEnabled = supported || Settings.wakePhrase
+        wakeItem.state = Settings.wakePhrase ? .on : .off
+    }
+
+    @objc private func toggleWakePhrase() {
+        guard !Settings.wakePhrase else {
+            Settings.wakePhrase = false
+            refreshWakeItem()
+            updateWakeListener()
+            return
+        }
+        WakeListener.requestPermission { [weak self] _ in
+            // Without the permission the listener reports it and turns the option off.
+            Settings.wakePhrase = true
+            self?.refreshWakeItem()
+            self?.updateWakeListener()
+        }
+    }
+
+    /// Listens only while the option is on and the Mac is in use. A dictation
+    /// that was started by voice keeps the listener until its end, because the
+    /// listener notices the pause.
+    private func updateWakeListener() {
+        if Settings.wakePhrase, !screenLocked, !asleep {
+            wakeListener.start()
+        } else if !startedByVoice || screenLocked || asleep {
+            wakeListener.stop()
+        }
+    }
+
+    private func wakePhraseHeard() {
+        guard Settings.wakePhrase, mode == .idle, heldKey == nil, pendingStart == nil,
+              session.state != .recording, session.state != .transcribing else { return }
+        startHandsFree(label: hotKeyLabel, byVoice: true)
+    }
+
+    /// The provider listens now: say so with a sound and wait for a pause.
+    private func watchForPause() {
+        guard pauseWatch == nil else { return }
+        NSSound(named: "Tink")?.play()
+        pauseWatch = PauseWatch(listeningSince: Date())
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.checkPause() }
+        RunLoop.main.add(timer, forMode: .common)
+        pauseTimer = timer
+    }
+
+    private func checkPause() {
+        // While the listener is off or tries again, silence means nothing.
+        if !wakeListener.isHearing { pauseWatch?.wordHeard(at: Date()) }
+        switch pauseWatch?.verdict(at: Date()) {
+        case .stop:
+            log("pause noticed; stopping")
+            stopHandsFree()
+        case .heardNothing:
+            log("no speech after the wake phrase")
+            handsFreeTimer?.invalidate()
+            handsFreeTimer = nil
+            mode = .idle
+            voiceDictationEnded()
+            heardNothing = true
+            session.cancelRecording()
+            heardNothing = false
+        case .keepGoing, nil:
+            break
+        }
+    }
+
+    private func voiceDictationEnded() {
+        pauseTimer?.invalidate()
+        pauseTimer = nil
+        pauseWatch = nil
+        startedByVoice = false
+        updateWakeListener()
+    }
+
     private func cancelPendingStart() {
         pendingStart?.cancel()
         pendingStart = nil
@@ -4816,7 +4960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recordingText: String {
         guard session.isListening else { return "Connecting… speak when this turns red" }
         return (mode == .handsFree
-            ? "Hands-free: tap \(handsFreeLabel) to stop"
+            ? "Hands-free: \(startedByVoice ? "pause or " : "")tap \(handsFreeLabel) to stop"
             : "Recording… release \(hotKeyLabel) to stop")
             + (rephraseNext ? " · Rephrase" : "")
     }
@@ -4867,16 +5011,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mode = .idle
             handsFreeTimer?.invalidate()
             handsFreeTimer = nil
+            voiceDictationEnded()
         }
         switch state {
         case .recording:
             showRecordingPill()
+            if startedByVoice && session.isListening { watchForPause() }
             Focus.wakeIfNoTextBox()
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .cancelling:
             typer?.stop(.other)
-            overlay.show("Too short. Hold \(hotKeyLabel) to talk, or double-tap for hands-free",
+            overlay.show(heardNothing ? "Heard nothing"
+                            : "Too short. Hold \(hotKeyLabel) to talk, or double-tap for hands-free",
                          color: .systemGray, pulse: false, hideAfter: 2.5)
         case .ready:
             if restartWhenIdle {
@@ -5215,6 +5362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshMicrophones()
+        refreshWakeItem()
     }
 
     /// Lists the microphones each time the menu opens, so plugged-in devices show up.
