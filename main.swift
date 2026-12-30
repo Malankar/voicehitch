@@ -2072,12 +2072,22 @@ struct PauseWatch {
 
     private let listeningSince: Date
     private var lastWord: Date?
-    private var lost = false
+    private var recogniserHeard = false
+    private(set) var lost = false
 
     init(listeningSince: Date) { self.listeningSince = listeningSince }
 
     mutating func wordHeard(at time: Date) {
-        if time.timeIntervalSince(listeningSince) > Self.startSound { lastWord = time }
+        if time.timeIntervalSince(listeningSince) > Self.startSound {
+            lastWord = time
+            recogniserHeard = true
+        }
+    }
+
+    /// The provider sent words. They can come seconds late, so they count only
+    /// while the recogniser has noticed nothing.
+    mutating func providerHeard(at time: Date) {
+        if !recogniserHeard { lastWord = time }
     }
 
     /// Without the recogniser nobody knows when the words stop, so only the key
@@ -2116,6 +2126,19 @@ struct RoomLevel {
     }
 }
 
+/// How long to wait after an error of the recogniser: longer after each one,
+/// and nil, which means give up, after the sixth in a short time.
+struct Retries {
+    private(set) var count = 0
+    private var last = Date.distantPast
+
+    mutating func failed(at time: Date) -> TimeInterval? {
+        count = time.timeIntervalSince(last) > 60 ? 1 : count + 1
+        last = time
+        return count <= 5 ? pow(2, Double(count - 1)) : nil
+    }
+}
+
 /// Listens for "Hey Jarvis" with Apple's speech recogniser, on this Mac only.
 /// The words it hears are never logged or saved. Everything runs on the main
 /// queue; the recogniser itself is a separate process of macOS.
@@ -2130,16 +2153,12 @@ final class WakeListener {
     var onProblem: (Problem) -> Void = { _ in }
 
     private(set) var isRunning = false
-    /// False while it waits to try again after an error. Words spoken then are missed.
+    /// False while no sound comes in or it waits to try again after an error.
+    /// Words spoken then are missed.
     private(set) var isHearing = false
 
     private static let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     static var isSupported: Bool { recognizer?.supportsOnDeviceRecognition ?? false }
-
-    /// How long to wait after this many errors in a row; nil means give up.
-    static func retryDelay(_ failures: Int) -> TimeInterval? {
-        failures <= 5 ? pow(2, Double(failures - 1)) : nil
-    }
 
     /// A request cannot grow for ever, so a fresh one takes over after this time.
     private let requestLife: TimeInterval = 50
@@ -2158,7 +2177,8 @@ final class WakeListener {
     private var recent: [AVAudioPCMBuffer] = []
     private var words = ""
     private var room = RoomLevel()
-    private var failures = 0
+    private var retries = Retries()
+    private var gotSound = false
     private var phraseAt = Date.distantPast
 
     static func requestPermission(_ done: @escaping (Bool) -> Void) {
@@ -2173,7 +2193,7 @@ final class WakeListener {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return onProblem(.notAllowed) }
         isRunning = true
-        failures = 0
+        retries = Retries()
         log("listening for the wake phrase")
         startEngine()
     }
@@ -2210,17 +2230,23 @@ final class WakeListener {
 
     /// The engine keeps the old microphone when another one becomes the default.
     func microphoneChanged() {
-        if isRunning, engine != nil { startEngine() }
+        if isRunning, fileTimer == nil { startEngine() }
     }
 
     private func startEngine() {
         stopEngine()
+        isHearing = false
+        gotSound = false
         room = RoomLevel()
         let engine = AVAudioEngine()
         let format = engine.inputNode.outputFormat(forBus: 0)
         // Without a microphone the format is empty, and a tap on it would crash.
-        guard format.sampleRate > 0, format.channelCount > 0 else { return retry("no microphone") }
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self, weak engine] buffer, _ in
+        // The next change of the microphone starts the engine.
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            generation += 1
+            return log("wake phrase: waiting for a microphone")
+        }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self, weak engine] buffer, _ in
             DispatchQueue.main.async {
                 guard let self, let engine, engine === self.engine else { return }
                 self.feed(buffer)
@@ -2231,6 +2257,7 @@ final class WakeListener {
         engineObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
+            self?.isHearing = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 guard let self, self.isRunning, engine === self.engine else { return }
                 self.startEngine()
@@ -2250,6 +2277,10 @@ final class WakeListener {
 
     private func feed(_ buffer: AVAudioPCMBuffer) {
         guard isRunning else { return }
+        if !gotSound {
+            gotSound = true
+            isHearing = true
+        }
         if room.isSpeech(RoomLevel.level(buffer), at: Date()) { onSpeech() }
         request?.append(buffer)
         recent.append(buffer)
@@ -2270,12 +2301,11 @@ final class WakeListener {
         self.request = request
         requestStarted = Date()
         words = ""
-        isHearing = true
+        isHearing = gotSound
         task = Self.recognizer?.recognitionTask(with: request) { [weak self] result, error in
             DispatchQueue.main.async {
                 guard let self, self.isRunning, mine == self.generation else { return }
                 if let result {
-                    self.failures = 0
                     self.heard(result.bestTranscription.formattedString)
                     if result.isFinal, mine == self.generation { self.renew(replay: false) }
                 } else if let error = error as NSError? {
@@ -2308,9 +2338,9 @@ final class WakeListener {
         generation += 1
         let mine = generation
         isHearing = false
-        failures += 1
-        log("wake phrase: \(reason) (\(failures) in a row)")
-        guard let delay = Self.retryDelay(failures) else {
+        let delay = retries.failed(at: Date())
+        log("wake phrase: \(reason) (\(retries.count) in a row)")
+        guard let delay else {
             stop()
             return onProblem(.failed)
         }
@@ -3138,9 +3168,17 @@ func runLogicChecks() -> Bool {
     watch.recogniserLost()
     check("a lost recogniser is not a pause", watch.verdict(at: at(60)) == .keepGoing)
 
+    var retries = Retries()
     check("the recogniser is tried again after 1, 2, 4, 8 and 16 s, then given up",
-          (1...6).map(WakeListener.retryDelay) == [1, 2, 4, 8, 16, nil])
-
+          [0, 1, 3, 7, 15, 31].map { retries.failed(at: at($0)) } == [1, 2, 4, 8, 16, nil])
+    retries = Retries()
+    check("errors far apart never add up", (0..<20).allSatisfy { retries.failed(at: at(Double($0) * 90)) == 1 })
+    watch = PauseWatch(listeningSince: t0)
+    watch.providerHeard(at: at(3))
+    check("words that only the provider hears count", watch.verdict(at: at(4.9)) == .keepGoing && watch.verdict(at: at(5.1)) == .stop)
+    watch.wordHeard(at: at(4))
+    watch.providerHeard(at: at(5.5))
+    check("late words of the provider do not delay the stop", watch.verdict(at: at(6.1)) == .stop)
     watch = PauseWatch(listeningSince: t0)
     watch.wordHeard(at: at(0.6))
     check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(5.1)) == .heardNothing)
@@ -4573,6 +4611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.onLiveText = { [weak self] text in
             guard let self else { return }
             self.typer?.update(text, held: self.heldKey)
+            self.pauseWatch?.providerHeard(at: Date())
         }
         session.wantsLiveText = { [weak self] in
             guard let self, let typer = self.typer else { return false }
@@ -4855,10 +4894,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.pauseWatch?.recogniserLost()
             Settings.wakePhrase = false
             self.refreshWakeItem()
-            self.overlay.show(problem == .notAllowed
-                                ? "Allow VoiceHitch under Speech Recognition in Privacy & Security"
-                                : "\"Hey Jarvis\" stopped working. Turn it on again in the menu",
-                              color: .systemOrange, pulse: false, hideAfter: 5)
+            let message = problem == .notAllowed
+                ? "Allow VoiceHitch under Speech Recognition in Privacy & Security"
+                : "\"Hey Jarvis\" stopped working. Turn it on again in the menu"
+            self.resultLine.title = message
+            // The pill of a recording must stay; it now names only the key.
+            if self.session.state == .recording { return self.showRecordingPill() }
+            self.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 5)
         }
         // Nobody dictates while the Mac is locked or asleep, so the microphone goes off.
         let distributed = DistributedNotificationCenter.default()
@@ -4870,11 +4912,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.updateWakeListener()
             }
         }
-        observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.screenLocked = true }
+        observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.screenLocked = true; $0.endVoiceDictation() }
         observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.screenLocked = false }
-        observe(workspace, NSWorkspace.willSleepNotification) { $0.asleep = true }
+        observe(workspace, NSWorkspace.willSleepNotification) { $0.asleep = true; $0.endVoiceDictation() }
         observe(workspace, NSWorkspace.didWakeNotification) { $0.asleep = false }
         updateWakeListener()
+    }
+
+    /// Without the listener nothing would notice a pause, and the provider would
+    /// go on recording a locked Mac.
+    private func endVoiceDictation() {
+        guard startedByVoice, mode == .handsFree else { return }
+        log("locked or asleep; stopping")
+        stopHandsFree()
     }
 
     private func refreshWakeItem() {
@@ -4965,7 +5015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recordingText: String {
         guard session.isListening else { return "Connecting… speak when this turns red" }
         return (mode == .handsFree
-            ? "Hands-free: \(startedByVoice ? "pause or " : "")tap \(handsFreeLabel) to stop"
+            ? "Hands-free: \(startedByVoice && pauseWatch?.lost != true ? "pause or " : "")tap \(handsFreeLabel) to stop"
             : "Recording… release \(hotKeyLabel) to stop")
             + (rephraseNext ? " · Rephrase" : "")
     }
