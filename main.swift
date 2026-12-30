@@ -2040,6 +2040,45 @@ enum AudioInputs {
     }
 }
 
+// MARK: - Wake phrase
+
+/// "Hey Jarvis", which starts hands-free mode.
+enum WakePhrase {
+    /// The recogniser sometimes writes "hi" or "hay" for "hey".
+    static func isIn(_ text: String) -> Bool {
+        let words = text.lowercased().split { !$0.isLetter && $0 != "'" }
+        return zip(words, words.dropFirst()).contains { ["hey", "hi", "hay"].contains($0) && $1.hasPrefix("jarvis") }
+    }
+}
+
+/// Decides when a dictation that was started by voice is over.
+struct PauseWatch {
+    enum Verdict { case keepGoing, stop, heardNothing }
+
+    /// A dictation ends this long after its last word.
+    static let pause: TimeInterval = 2
+    /// It is thrown away when no word comes within this time.
+    static let firstWord: TimeInterval = 5
+
+    private let listeningSince: Date
+    private var lastWord: Date?
+    private var lost = false
+
+    init(listeningSince: Date) { self.listeningSince = listeningSince }
+
+    mutating func wordHeard(at time: Date) { lastWord = time }
+
+    /// Without the recogniser nobody knows when the words stop, so only the key
+    /// and the time limit end the dictation.
+    mutating func recogniserLost() { lost = true }
+
+    func verdict(at time: Date) -> Verdict {
+        if lost { return .keepGoing }
+        if let lastWord { return time.timeIntervalSince(lastWord) >= Self.pause ? .stop : .keepGoing }
+        return time.timeIntervalSince(listeningSince) >= Self.firstWord ? .heardNothing : .keepGoing
+    }
+}
+
 // MARK: - Updates
 
 /// Asks GitHub for the newest release.
@@ -2814,6 +2853,23 @@ func runLogicChecks() -> Bool {
     check("erasing the scrollback keeps the screen", screen("abc\u{1B}[3J").lines.first == "abc")
     check("a huge cursor move stops at the last row",
           screen("\u{1B}[9223372036854775807Bx").lines.last == "x")
+
+    for text in ["Hey Jarvis", "hey, jarvis!", "Hi Jarvis", "so hay Jarvis fix it"] {
+        check("wakes on \"\(text)\"", WakePhrase.isIn(text))
+    }
+    for text in ["I asked Jarvis about it", "Hey Travis", "Hey, service is down", "jarvis", "they jarvis", ""] {
+        check("does not wake on \"\(text)\"", !WakePhrase.isIn(text))
+    }
+    let t0 = Date(timeIntervalSince1970: 0)
+    func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
+    var watch = PauseWatch(listeningSince: t0)
+    check("4.9 s without a first word goes on", watch.verdict(at: at(4.9)) == .keepGoing)
+    check("5.1 s without a first word is nothing", watch.verdict(at: at(5.1)) == .heardNothing)
+    watch.wordHeard(at: at(3))
+    check("a pause of 1.9 s goes on", watch.verdict(at: at(4.9)) == .keepGoing)
+    check("a pause of 2.1 s stops", watch.verdict(at: at(5.1)) == .stop)
+    watch.recogniserLost()
+    check("a lost recogniser is not a pause", watch.verdict(at: at(60)) == .keepGoing)
 
     print(failures == 0 ? "logic checks: PASS" : "logic checks: \(failures) FAILED")
     return failures == 0
