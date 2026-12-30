@@ -2177,10 +2177,21 @@ struct RoomLevel {
 
     /// The loudness in decibels; 0 is the loudest.
     static func level(_ buffer: AVAudioPCMBuffer) -> Double {
-        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return -120 }
+        level(buffer, 0..<Int(buffer.frameLength))
+    }
+
+    /// The loudness of each piece of `seconds` in the buffer.
+    static func levels(_ buffer: AVAudioPCMBuffer, every seconds: Double) -> [Double] {
+        let all = Int(buffer.frameLength)
+        let piece = max(1, Int(buffer.format.sampleRate * seconds))
+        return stride(from: 0, to: all, by: piece).map { level(buffer, $0..<min($0 + piece, all)) }
+    }
+
+    private static func level(_ buffer: AVAudioPCMBuffer, _ frames: Range<Int>) -> Double {
+        guard let samples = buffer.floatChannelData?[0], !frames.isEmpty else { return -120 }
         var sum: Float = 0
-        for i in 0..<Int(buffer.frameLength) { sum += samples[i * buffer.stride] * samples[i * buffer.stride] }
-        return 20 * log10(Double(sum / Float(buffer.frameLength)).squareRoot() + 1e-6)
+        for i in frames { sum += samples[i * buffer.stride] * samples[i * buffer.stride] }
+        return 20 * log10(Double(sum / Float(frames.count)).squareRoot() + 1e-6)
     }
 }
 
@@ -2892,6 +2903,42 @@ func runLogicChecks() -> Bool {
     check("a change of more than the limit is refused", plan(fifty, "y") == "none")
     check("a change of exactly the limit is allowed", plan(String(repeating: "x", count: 40), "") == "40|")
     check("with no limit a long change is allowed", plan(fifty, "y", limit: nil) == "50|y")
+
+    func pill(listening: Bool = true, key: String? = "Fn", hint: Bool = false, countdown: Int? = nil,
+              secondsLeft: Int? = nil, rephrase: Bool = false) -> PillContent {
+        .recording(listening: listening, key: key, hint: hint, countdown: countdown, secondsLeft: secondsLeft,
+                   rephrase: rephrase)
+    }
+    check("the pill says to wait until the app listens",
+          pill(listening: false, hint: true) == PillContent(bars: .waiting, items: [.dimText("Wait…")]))
+    check("holding a key shows only bars", pill(key: nil, hint: true) == PillContent(bars: .voice))
+    check("hands-free first says how to stop",
+          pill(hint: true).items == [.dimText("Tap"), .key("Fn"), .dimText("to stop")])
+    check("hands-free then shows only the key", pill() == PillContent(bars: .voice, items: [.key("Fn")]))
+    check("a countdown comes before the time left",
+          pill(countdown: 3, secondsLeft: 24) == PillContent(bars: .resting, items: [.text("Stopping in 3")]))
+    check("the last seconds are a clock", pill(hint: true, secondsLeft: 4).items == [.text("0:04 left"), .key("Fn")])
+    check("rephrase shows in every listening state",
+          [pill(key: nil, rephrase: true), pill(rephrase: true), pill(countdown: 1, rephrase: true),
+           pill(secondsLeft: 9, rephrase: true)].allSatisfy { $0.items.last == .rephrase })
+
+    /// The heights for levels that come in 50 times a second.
+    func heights(_ levels: [Double]) -> [Double] {
+        var scale = VoiceScale()
+        return levels.enumerated().map {
+            scale.height($1, at: Date(timeIntervalSinceReferenceDate: Double($0) / 50))
+        }
+    }
+    func seconds(_ count: Int, _ level: Double) -> [Double] { Array(repeating: level, count: count * 50) }
+    check("a silent room leaves the bars down", heights(seconds(3, -62)).max()! < 0.05)
+    check("speech raises the bars", heights(seconds(2, -60) + seconds(1, -25)).last! > 0.5)
+    check("a quiet microphone raises the bars too", heights(seconds(2, -68) + seconds(1, -44)).last! > 0.5)
+    check("speech only 12 dB above the room raises the bars", heights(seconds(2, -56) + seconds(1, -44)).last! > 0.5)
+    check("the small noises of a room hardly move the bars",
+          heights((0..<150).map { [-60, -57, -54][$0 % 3] }).max()! < 0.15)
+    check("speech from the first moment raises the bars", heights([-25]).last! > 0.5)
+    check("a loud room settles down", heights(seconds(3, -35)).last! < 0.05)
+    check("no sound at all is safe", heights([-120, -120]).allSatisfy { $0 == 0 })
 
     // The typer against a pretend app: `box` is the text box it types into.
     final class Desk {
@@ -4064,14 +4111,400 @@ final class LiveTyper {
     }
 }
 
+// MARK: - Recording pill
+
+/// What the pill shows: bars, or a coloured dot for a short message, and the
+/// words and keys next to them.
+struct PillContent: Equatable {
+    enum Bars: Equatable {
+        /// The bars follow the voice.
+        case voice
+        /// Not listening yet: words spoken now are lost.
+        case waiting
+        /// A pause is about to end the dictation.
+        case resting
+        /// The speech has ended and the text is on its way.
+        case working
+        case dot(NSColor)
+    }
+
+    enum Item: Equatable {
+        case text(String)
+        case dimText(String)
+        case key(String)
+        case rephrase
+    }
+
+    var bars: Bars
+    var items: [Item] = []
+
+    /// The pill during a recording. `key` is the key that stops it, or nil
+    /// while the user holds a key; `hint` puts words around that key.
+    static func recording(listening: Bool, key: String?, hint: Bool, countdown: Int?, secondsLeft: Int?,
+                          rephrase: Bool) -> PillContent {
+        guard listening else { return PillContent(bars: .waiting, items: [.dimText("Wait…")]) }
+        let mark: [Item] = rephrase ? [.rephrase] : []
+        if let countdown { return PillContent(bars: .resting, items: [.text("Stopping in \(countdown)")] + mark) }
+        guard let key else { return PillContent(bars: .voice, items: mark) }
+        if let secondsLeft {
+            let clock = String(format: "%d:%02d left", secondsLeft / 60, secondsLeft % 60)
+            return PillContent(bars: .voice, items: [.text(clock), .key(key)] + mark)
+        }
+        let stop: [Item] = hint ? [.dimText("Tap"), .key(key), .dimText("to stop")] : [.key(key)]
+        return PillContent(bars: .voice, items: stop + mark)
+    }
+}
+
+/// Turns loudness into the height of the bars, from 0 to 1. It compares with the
+/// quiet and the loud moments of the last 10 seconds, so that a quiet microphone
+/// moves the bars too and the noise of a room does not.
+struct VoiceScale {
+    private var levels: [(time: Date, level: Double)] = []
+    private var start: Date?
+
+    mutating func height(_ decibels: Double, at time: Date) -> Double {
+        let level = max(decibels, -70)
+        levels.append((time, level))
+        levels.removeAll { time.timeIntervalSince($0.time) > 10 }
+        var room = levels.map(\.level).min() ?? level
+        // Someone may speak from the first moment, before there was any quiet.
+        if time.timeIntervalSince(start ?? time) < 1.5 { room = min(room, -50) }
+        start = start ?? time
+        let quiet = room + 5
+        let loud = max(levels.map(\.level).max() ?? level, quiet + 12)
+        return min(max((level - quiet) / (loud - quiet), 0), 1)
+    }
+}
+
+/// Measures how loud the microphone is while a dictation records. The command-line
+/// tools record by themselves and do not tell the app the level. Only the loudness
+/// is used: the sound is not kept, logged or sent.
+final class VoiceMeter {
+    /// Called on the main queue with 0 to 1.
+    var onHeight: (Double) -> Void = { _ in }
+
+    /// Opening a microphone takes time, so the engine lives on its own queue and
+    /// never holds up the keys.
+    private let queue = DispatchQueue(label: "voice-meter")
+    private var isRunning = false
+    // Used on `queue` only.
+    private var engine: AVAudioEngine?
+    private var observer: NSObjectProtocol?
+    private var restarts = 0
+    // Used on the main queue only.
+    private var generation = 0
+    private var scale = VoiceScale()
+
+    func start() {
+        guard !isRunning, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        isRunning = true
+        generation += 1
+        scale = VoiceScale()
+        let mine = generation
+        queue.async {
+            self.restarts = 0
+            self.open(mine)
+        }
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        generation += 1
+        queue.async { self.close() }
+    }
+
+    private func open(_ mine: Int) {
+        close()
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        // Without a microphone the format is empty, and a tap on it would crash.
+        guard format.sampleRate > 0, format.channelCount > 0 else { return log("voice bars: no microphone") }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            // macOS hands over about 0.1 s of sound at a time. The bars get it in
+            // pieces of 0.02 s, one after the other, so that they move smoothly.
+            for (i, level) in RoomLevel.levels(buffer, every: 0.02).enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.02) {
+                    guard let self, mine == self.generation else { return }
+                    self.onHeight(self.scale.height(level, at: Date()))
+                }
+            }
+        }
+        self.engine = engine
+        // macOS stops the engine when the microphone changes.
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self, weak engine] _ in
+            self?.queue.asyncAfter(deadline: .now() + 0.3) {
+                // A closed engine is no longer the current one, so nothing opens after stop().
+                guard let self, let engine, engine === self.engine, self.restarts < 5 else { return }
+                self.restarts += 1
+                self.open(mine)
+            }
+        }
+        do { try engine.start() } catch {
+            log("voice bars: the microphone did not start")
+            close()
+        }
+    }
+
+    private func close() {
+        observer.map(NotificationCenter.default.removeObserver)
+        observer = nil
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+    }
+}
+
+/// Draws the pill: a dark capsule with bars and a glow around it. Everything is
+/// drawn in one go, so the capsule can change its width smoothly around the words.
+final class PillView: NSView {
+    static let height: CGFloat = 40
+    /// Room around the capsule for the glow and the shadow.
+    static let margin: CGFloat = 36
+    static let background = NSColor(srgbRed: 0.055, green: 0.051, blue: 0.071, alpha: 0.97)
+    static let border = NSColor(white: 1, alpha: 0.17)
+
+    private static let red = NSColor(srgbRed: 1, green: 0.373, blue: 0.341, alpha: 1)
+    private static let amber = NSColor(srgbRed: 1, green: 0.761, blue: 0.294, alpha: 1)
+    private static let violet = NSColor(srgbRed: 0.788, green: 0.651, blue: 1, alpha: 1)
+    private static let voiceColours = NSGradient(colors: [
+        NSColor(srgbRed: 1, green: 0.604, blue: 0.42, alpha: 1), red, NSColor(srgbRed: 1, green: 0.31, blue: 0.604, alpha: 1)])!
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+    private static let barCount = 15
+    private static let barWidth: CGFloat = 3.4
+    private static let barsSize = NSSize(width: 92, height: 28)
+    private static let padding: CGFloat = 15
+    private static let gap: CGFloat = 10
+
+    private(set) var content = PillContent(bars: .working)
+    /// The width of the capsule now; it moves towards `targetWidth`.
+    private var width: CGFloat = 0
+    private var targetWidth: CGFloat = 0
+    private var level: CGFloat = 0
+    private var heard: CGFloat = 0
+    private var heardAt = -Double.infinity
+    private var shownAt = 0.0
+    private var clock = 0.0
+    private var timer: Timer?
+    private var reduceMotion = false
+    private var halos: [NSColor: NSBitmapImageRep] = [:]
+    private var halosFor = NSSize.zero
+    private var halosWidth: CGFloat = 0
+
+    /// The size the panel needs, also while the capsule still shrinks.
+    var panelSize: NSSize {
+        NSSize(width: ceil(max(width, targetWidth)) + 2 * Self.margin, height: Self.height + 2 * Self.margin)
+    }
+
+    func show(_ new: PillContent) {
+        let fresh = timer == nil
+        if fresh || new.bars != content.bars { shownAt = CACurrentMediaTime() }
+        content = new
+        targetWidth = 2 * Self.padding + new.items.reduce(leadWidth) { $0 + Self.gap + Self.width($1) }
+        reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if fresh || reduceMotion { width = targetWidth }
+        if fresh {
+            level = 0
+            clock = CACurrentMediaTime()
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+        needsDisplay = true
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// The loudness of the voice, 0 to 1.
+    func hear(_ height: Double) {
+        heard = CGFloat(height)
+        heardAt = CACurrentMediaTime()
+    }
+
+    /// Stands still at one moment, for a picture.
+    func freeze(level: CGFloat, clock: Double) {
+        stop()
+        self.level = level
+        self.clock = clock
+        width = targetWidth
+    }
+
+    private func tick() {
+        clock = CACurrentMediaTime()
+        if abs(width - targetWidth) > 0.3 { width += (targetWidth - width) * 0.22 } else { width = targetWidth }
+        var goal: CGFloat = 0
+        if content.bars == .voice {
+            if clock - heardAt < 0.5 {
+                goal = heard
+            } else if clock - max(shownAt, heardAt) > 1 {
+                // No level comes in: a calm movement shows that the recording goes on.
+                goal = reduceMotion ? 0.25 : 0.25 + 0.1 * CGFloat(sin(clock * 2))
+            }
+        }
+        level += (goal - level) * (goal > level ? 0.45 : 0.14)
+        // A message with a dot does not move.
+        if case .dot = content.bars, width == targetWidth { stop() }
+        needsDisplay = true
+    }
+
+    // MARK: Drawing
+
+    private var leadWidth: CGFloat {
+        if case .dot = content.bars { return 8 }
+        return Self.barsSize.width
+    }
+
+    private static func label(_ item: PillContent.Item) -> NSAttributedString {
+        let (text, font, colour): (String, NSFont, NSColor)
+        switch item {
+        case .text(let words): (text, font, colour) = (words, Self.font, .white)
+        case .dimText(let words): (text, font, colour) = (words, Self.font, NSColor(white: 1, alpha: 0.66))
+        case .key(let name): (text, font, colour) = (name, .systemFont(ofSize: 11, weight: .semibold), .white)
+        case .rephrase: (text, font, colour) = ("✦ Rephrase", .systemFont(ofSize: 13, weight: .semibold), violet)
+        }
+        return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: colour])
+    }
+
+    private static func width(_ item: PillContent.Item) -> CGFloat {
+        let text = ceil(label(item).size().width)
+        if case .key = item { return text + 12 }
+        return text
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let capsule = NSRect(x: bounds.midX - width / 2, y: Self.margin, width: width, height: Self.height)
+        let shape = NSBezierPath(roundedRect: capsule.insetBy(dx: 0.5, dy: 0.5),
+                                 xRadius: Self.height / 2, yRadius: Self.height / 2)
+        // The glow tells whether words are heard: red yes, amber not yet, none not needed.
+        let glow: (colour: NSColor, strength: CGFloat)?
+        switch content.bars {
+        case .voice: glow = (Self.red, reduceMotion ? 0.6 : 0.3 + level * 0.7)
+        case .waiting: glow = (Self.amber, 0.35)
+        default: glow = nil
+        }
+        halo(NSColor(white: 0, alpha: 0.4), blur: 18, down: 5, shape)?.draw(in: bounds)
+        if let glow {
+            halo(glow.colour.withAlphaComponent(0.7), blur: 26, down: 0, shape)?
+                .draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 0.15 + glow.strength * 0.85,
+                      respectFlipped: true, hints: nil)
+        }
+        Self.background.setFill()
+        shape.fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        var x = capsule.minX + Self.padding
+        drawLead(at: x, middle: capsule.midY)
+        x += leadWidth
+        for item in content.items {
+            x += Self.gap
+            let label = Self.label(item)
+            let size = label.size()
+            let itemWidth = Self.width(item)
+            if case .key = item {
+                NSColor(white: 1, alpha: 0.15).setFill()
+                NSBezierPath(roundedRect: NSRect(x: x, y: capsule.midY - 10, width: itemWidth, height: 20),
+                             xRadius: 5.5, yRadius: 5.5).fill()
+            }
+            label.draw(at: NSPoint(x: x + (itemWidth - size.width) / 2, y: capsule.midY - size.height / 2))
+            x += itemWidth
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        (glow.map { $0.colour.withAlphaComponent(0.3 + $0.strength * 0.4) } ?? Self.border).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+    }
+
+    /// The light or shadow around the capsule. A blur is slow to draw, so its
+    /// picture is kept until the capsule changes its size.
+    private func halo(_ colour: NSColor, blur: CGFloat, down: CGFloat, _ shape: NSBezierPath) -> NSBitmapImageRep? {
+        if halosFor != bounds.size || halosWidth != width {
+            halos = [:]
+            (halosFor, halosWidth) = (bounds.size, width)
+        }
+        if let kept = halos[colour] { return kept }
+        guard let picture = bitmapImageRepForCachingDisplay(in: bounds),
+              let context = NSGraphicsContext(bitmapImageRep: picture) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        let shadow = NSShadow()
+        shadow.shadowColor = colour
+        shadow.shadowBlurRadius = blur
+        shadow.shadowOffset = NSSize(width: 0, height: -down)
+        shadow.set()
+        NSColor.black.setFill()
+        shape.fill()
+        // Only the part outside the capsule is needed.
+        NSShadow().set()
+        context.compositingOperation = .clear
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        halos[colour] = picture
+        return picture
+    }
+
+    private func drawLead(at x: CGFloat, middle: CGFloat) {
+        if case .dot(let colour) = content.bars {
+            colour.setFill()
+            NSBezierPath(ovalIn: NSRect(x: x, y: middle - 4, width: 8, height: 8)).fill()
+            return
+        }
+        let bars = NSBezierPath()
+        let step = (Self.barsSize.width - Self.barWidth) / CGFloat(Self.barCount - 1)
+        for i in 0..<Self.barCount {
+            let height = Self.barWidth + barHeight(i)
+            bars.append(NSBezierPath(roundedRect: NSRect(x: x + CGFloat(i) * step, y: middle - height / 2,
+                                                         width: Self.barWidth, height: height),
+                                     xRadius: Self.barWidth / 2, yRadius: Self.barWidth / 2))
+        }
+        switch content.bars {
+        case .waiting:
+            Self.amber.setFill()
+            bars.fill()
+        case .resting:
+            NSColor(white: 1, alpha: 0.44).setFill()
+            bars.fill()
+        default:
+            NSGraphicsContext.saveGraphicsState()
+            bars.addClip()
+            Self.voiceColours.draw(in: NSRect(x: x, y: middle - 20, width: Self.barsSize.width, height: 40), angle: 0)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// How much bar `i` is higher than a dot.
+    private func barHeight(_ i: Int) -> CGFloat {
+        let i = Double(i)
+        let time = reduceMotion ? 0 : clock
+        func ripple(_ height: Double) -> CGFloat {
+            reduceMotion ? 0 : CGFloat(height * pow(max(0, sin(time * 5 - i * 0.45)), 3))
+        }
+        switch content.bars {
+        case .waiting: return ripple(3)
+        case .working: return ripple(11)
+        case .resting, .voice:
+            // The middle bars are the highest, and neighbours differ a little.
+            let place = 1 - abs(i - 7) / 9.5
+            let wiggle = 0.6 + 0.4 * sin(time * 11 + i * 1.9) * cos(time * 6.1 - i * 2.3)
+            return level * (Self.barsSize.height - Self.barWidth) * CGFloat(place * wiggle)
+        case .dot: return 0
+        }
+    }
+}
+
 // MARK: - On-screen indicator
 
 /// A small pill near the bottom of the screen that shows what the helper is
 /// doing. It never takes keyboard focus, so the paste still goes to your app.
 final class Overlay {
     private let panel: NSPanel
-    private let dot = NSView()
-    private let label = NSTextField(labelWithString: "")
+    private let pill = PillView()
     private var hideWork: DispatchWorkItem?
 
     init() {
@@ -4079,59 +4512,33 @@ final class Overlay {
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        let background = NSView()
-        background.wantsLayer = true
-        background.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.92).cgColor
-        background.layer?.cornerRadius = 20
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 6
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        label.font = .systemFont(ofSize: 14, weight: .semibold)
-        label.textColor = .white
-        let stack = NSStackView(views: [dot, label])
-        stack.orientation = .horizontal
-        stack.spacing = 9
-        stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: 11, left: 16, bottom: 11, right: 18)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(stack)
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 12),
-            dot.heightAnchor.constraint(equalToConstant: 12),
-            stack.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: background.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-        ])
-        pill = background
-        panel.contentView = background
+        panel.contentView = pill
     }
 
-    private let pill: NSView
     private var boxText = ""
     private weak var copyButton: NSButton?
 
     var contentView: NSView { panel.contentView! }
 
     /// Puts the panel at the pill's place: centred, low on the screen with the mouse.
-    private func place(_ size: NSSize) {
+    /// `margin` is the empty room around what the panel shows.
+    private func place(_ size: NSSize, margin: CGFloat = 0) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.minY + 90, width: size.width, height: size.height),
+        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.minY + 90 - margin, width: size.width, height: size.height),
                        display: true)
         panel.orderFrontRegardless()
     }
 
     private func hide(after delay: TimeInterval) {
         hideWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.panel.orderOut(nil) }
+        let work = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -4143,7 +4550,9 @@ final class Overlay {
         boxText = text
         let box = HoverView()
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.92).cgColor
+        box.layer?.backgroundColor = PillView.background.cgColor
+        box.layer?.borderColor = PillView.border.cgColor
+        box.layer?.borderWidth = 1
         box.layer?.cornerRadius = 16
         box.onEnter = { [weak self] in self?.hideWork?.cancel() }
         box.onExit = { [weak self, weak box] in
@@ -4208,7 +4617,9 @@ final class Overlay {
         ])
 
         hideWork?.cancel()
+        pill.stop()
         panel.contentView = box
+        panel.hasShadow = true
         panel.ignoresMouseEvents = false
         box.layoutSubtreeIfNeeded()
         place(box.fittingSize)
@@ -4225,30 +4636,32 @@ final class Overlay {
 
     @objc private func closeClicked() { hide() }
 
-    func show(_ text: String, color: NSColor, pulse: Bool, hideAfter: TimeInterval? = nil) {
-        hideWork?.cancel()
-        if panel.contentView !== pill {
-            panel.contentView = pill
-        }
-        panel.ignoresMouseEvents = true
-        label.stringValue = text
-        dot.layer?.backgroundColor = color.cgColor
-        dot.layer?.removeAllAnimations()
-        if pulse {
-            let animation = CABasicAnimation(keyPath: "opacity")
-            animation.fromValue = 1
-            animation.toValue = 0.25
-            animation.duration = 0.6
-            animation.autoreverses = true
-            animation.repeatCount = .infinity
-            dot.layer?.add(animation, forKey: "pulse")
-        }
-        place(contentView.fittingSize)
+    /// A short message with a coloured dot.
+    func show(_ text: String, color: NSColor, hideAfter: TimeInterval? = nil) {
+        show(PillContent(bars: .dot(color), items: [.text(text)]))
         if let hideAfter { hide(after: hideAfter) }
     }
 
+    func show(_ content: PillContent) {
+        hideWork?.cancel()
+        if panel.contentView !== pill { panel.contentView = pill }
+        panel.ignoresMouseEvents = true
+        // The pill draws its own shadow and glow.
+        panel.hasShadow = false
+        if !panel.isVisible { pill.stop() }
+        pill.show(content)
+        place(pill.panelSize, margin: PillView.margin)
+    }
+
+    /// The loudness of the voice, 0 to 1.
+    func hear(_ height: Double) { pill.hear(height) }
+
+    /// Holds the pill still at one moment, for a picture.
+    func freeze(level: CGFloat, clock: Double) { pill.freeze(level: level, clock: clock) }
+
     func hide() {
         hideWork?.cancel()
+        pill.stop()
         panel.orderOut(nil)
     }
 }
@@ -4310,12 +4723,27 @@ func renderCheck(into folder: String) -> Never {
     draw(statusImage("mic", recording: false, description: ""), "icon-ready.png")
     draw(statusImage("mic.fill", recording: true, description: ""), "icon-recording.png")
     let overlay = Overlay()
-    overlay.show("Recording… release \(hotKeyLabel) to stop", color: .systemRed, pulse: false)
-    let view = overlay.contentView
-    view.layoutSubtreeIfNeeded()
-    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-    if let rep { view.cacheDisplay(in: view.bounds, to: rep) }
-    save(rep, "overlay-recording.png")
+    func recording(listening: Bool = true, key: String? = "Fn", hint: Bool = false, countdown: Int? = nil,
+                   secondsLeft: Int? = nil, rephrase: Bool = false) -> PillContent {
+        .recording(listening: listening, key: key, hint: hint, countdown: countdown, secondsLeft: secondsLeft,
+                   rephrase: rephrase)
+    }
+    let pills: [(String, PillContent, CGFloat)] = [
+        ("connecting", recording(listening: false), 0), ("holding", recording(key: nil), 0.9),
+        ("quiet", recording(key: nil), 0), ("hands-free-hint", recording(hint: true), 0.6),
+        ("hands-free", recording(), 0.9), ("rephrase", recording(key: nil, rephrase: true), 0.6),
+        ("countdown", recording(countdown: 3), 0.1), ("last-seconds", recording(secondsLeft: 24), 0.6),
+        ("transcribing", PillContent(bars: .working), 0),
+        ("translating", PillContent(bars: .working, items: [.dimText("Translating…")]), 0),
+        ("message", PillContent(bars: .dot(.systemOrange), items: [.text("Finish this dictation first")]), 0)]
+    for (name, content, level) in pills {
+        overlay.show(content)
+        overlay.freeze(level: level, clock: 1.3)
+        let view = overlay.contentView
+        let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+        if let rep { view.cacheDisplay(in: view.bounds, to: rep) }
+        save(rep, "pill-\(name).png")
+    }
     overlay.showTranscript("Send the report to the team tomorrow morning, and remind everyone that the review "
                            + "moved to Thursday afternoon because the room is booked on Wednesday all day long.",
                            status: "Pasted", color: .systemGreen)
@@ -4325,7 +4753,6 @@ func renderCheck(into folder: String) -> Never {
     if let boxRep { box.cacheDisplay(in: box.bounds, to: boxRep) }
     save(boxRep, "overlay-transcript.png")
     overlay.hide()
-    print("overlay size: \(view.bounds.size)")
     exit(0)
 }
 
@@ -4620,6 +5047,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shiftDirty = false
     /// Counts dictations the user started, so a late paste knows whether a newer one is running.
     private var recordingsStarted = 0
+    /// The first 3 seconds of a dictation: the pill says in words how to stop.
+    private var showsStopHint = false
+    /// The dictation, counted by `recordingsStarted`, that had its hint.
+    private var hintShownFor = 0
+    private let voiceMeter = VoiceMeter()
     /// Types the current dictation as it is spoken. A new one is made for each dictation.
     private var typer: LiveTyper?
     /// Translate and rephrase calls still running. While one runs, a new
@@ -4717,6 +5149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         session.onState = { [weak self] state in self?.render(state) }
         session.onTranscript = { [weak self] text in self?.deliver(text) }
+        voiceMeter.onHeight = { [weak self] in self?.overlay.hear($0) }
         session.onListening = { [weak self] in self?.render(.recording) }
         session.onLiveText = { [weak self] text in
             guard let self else { return }
@@ -4730,7 +5163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         session.onNotice = { [weak self] message in
             self?.resultLine.title = "Last: \(message)"
-            self?.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 4)
+            self?.overlay.show(message, color: .systemOrange, hideAfter: 4)
         }
         setUpWakePhrase()
         setUpLoginItem()
@@ -4923,8 +5356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// False, with a message, when the microphone is blocked.
     private func microphoneAllowed() -> Bool {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .denied else { return true }
-        overlay.show("Microphone is off. Allow VoiceHitch in Privacy & Security", color: .systemOrange,
-                     pulse: false, hideAfter: 3.5)
+        overlay.show("Microphone is off. Allow VoiceHitch in Privacy & Security", color: .systemOrange, hideAfter: 3.5)
         resultLine.title = "Last: microphone access is off"
         return false
     }
@@ -4933,7 +5365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingStart = nil
         guard microphoneAllowed() else { return }
         guard session.canBegin else {
-            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, hideAfter: 2.5)
             session.beginRecording()  // Restarts a stopped session.
             return
         }
@@ -4949,7 +5381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startHandsFree(label: String, byVoice: Bool) {
         guard microphoneAllowed() else { return }
         guard session.canBegin else {
-            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            overlay.show("Not ready: \(statusLine.title)", color: .systemOrange, hideAfter: 2.5)
             session.beginRecording()  // Restarts a stopped session.
             return
         }
@@ -4989,9 +5421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log("hands-free limit reached; stopping")
             stopHandsFree()
         } else if left <= 30, session.state == .recording, pauseCountdown == nil {
-            overlay.show("Hands-free: tap \(handsFreeLabel) to stop (\(Int(left.rounded(.up)))s left)"
-                         + (rephraseNext ? " · Rephrase" : ""),
-                         color: .systemRed, pulse: true)
+            showRecordingPill()
         }
     }
 
@@ -5019,7 +5449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.resultLine.title = message
             // The pill of a recording must stay; it now names only the key.
             if self.session.state == .recording { return self.showRecordingPill() }
-            self.overlay.show(message, color: .systemOrange, pulse: false, hideAfter: 5)
+            self.overlay.show(message, color: .systemOrange, hideAfter: 5)
         }
         // Nobody dictates while the Mac is locked or asleep, so the microphone goes off.
         let distributed = DistributedNotificationCenter.default()
@@ -5148,7 +5578,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showRecordingPill() {
-        overlay.show(recordingText, color: session.isListening ? .systemRed : .systemYellow, pulse: true)
+        let left = handsFreeLimit - Date().timeIntervalSince(handsFreeStartedAt)
+        overlay.show(.recording(listening: session.isListening, key: mode == .handsFree ? handsFreeLabel : nil,
+                                hint: showsStopHint, countdown: pauseCountdown,
+                                secondsLeft: left <= 30 ? Int(max(left, 0).rounded(.up)) : nil,
+                                rephrase: rephraseNext))
+    }
+
+    /// The app listens now: the bars follow the voice, and for 3 seconds a
+    /// hands-free pill says in words how to stop.
+    private func listeningBegan() {
+        voiceMeter.start()
+        guard hintShownFor != recordingsStarted else { return }
+        hintShownFor = recordingsStarted
+        showsStopHint = true
+        let dictation = recordingsStarted
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            guard dictation == self.recordingsStarted else { return }
+            self.showsStopHint = false
+            if self.session.state == .recording { self.showRecordingPill() }
+        }
     }
 
     private func render(_ state: SessionState) {
@@ -5195,18 +5644,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             handsFreeTimer = nil
             voiceDictationEnded()
         }
+        if state != .recording { voiceMeter.stop() }
         switch state {
         case .recording:
+            if session.isListening { listeningBegan() }
             showRecordingPill()
             if startedByVoice && session.isListening { watchForPause() }
             Focus.wakeIfNoTextBox()
         case .transcribing:
-            overlay.show("Transcribing…", color: .systemYellow, pulse: true)
+            overlay.show(PillContent(bars: .working))
         case .cancelling:
             typer?.stop(.other)
             overlay.show(heardNothing ? "Heard nothing"
                             : "Too short. Hold \(hotKeyLabel) to talk, or double-tap for hands-free",
-                         color: .systemGray, pulse: false, hideAfter: 2.5)
+                         color: .systemGray, hideAfter: 2.5)
         case .ready:
             if restartWhenIdle {
                 restartWhenIdle = false
@@ -5219,11 +5670,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !shownReadyHint {
                 shownReadyHint = true
                 if hotKeyRegistered {
-                    overlay.show("VoiceHitch is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen,
-                                 pulse: false, hideAfter: 3)
+                    overlay.show("VoiceHitch is ready. Hold \(hotKeyLabel) to dictate", color: .systemGreen, hideAfter: 3)
                 } else {
-                    overlay.show("Almost ready: allow VoiceHitch under Accessibility", color: .systemOrange,
-                                 pulse: false, hideAfter: 6)
+                    overlay.show("Almost ready: allow VoiceHitch under Accessibility", color: .systemOrange, hideAfter: 6)
                 }
             }
         default:
@@ -5269,7 +5718,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             resultLine.title = "Last: no speech captured"
-            overlay.show("No speech captured", color: .systemGray, pulse: false, hideAfter: 1.8)
+            overlay.show("No speech captured", color: .systemGray, hideAfter: 1.8)
             return
         }
         // Shift was tapped during the recording: paste a polished version instead.
@@ -5284,7 +5733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         resultLine.title = "Last: translating…"
-        overlay.show("Translating…", color: .systemYellow, pulse: true)
+        overlay.show(PillContent(bars: .working, items: [.dimText("Translating…")]))
         let started = Date()
         let provider = session.provider
         polishing += 1
@@ -5314,7 +5763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let toEnglish = Settings.translateToEnglish && Translator.needsTranslation(text)
         resultLine.title = "Last: rephrasing…"
-        overlay.show("Rephrasing…", color: .systemYellow, pulse: true)
+        overlay.show(PillContent(bars: .working, items: [.dimText("Rephrasing…")]))
         let started = Date()
         let provider = session.provider
         polishing += 1
@@ -5536,7 +5985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard provider != session.provider else { return }
         switch session.state {
         case .recording, .transcribing, .cancelling:
-            overlay.show("Finish this dictation first", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            overlay.show("Finish this dictation first", color: .systemOrange, hideAfter: 2.5)
             return
         default: break
         }
@@ -5585,7 +6034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard id != AudioInputs.defaultID() else { return }
         if !AudioInputs.setDefault(id) {
             log("could not switch microphone")
-            overlay.show("Could not switch to \(sender.title)", color: .systemOrange, pulse: false, hideAfter: 2.5)
+            overlay.show("Could not switch to \(sender.title)", color: .systemOrange, hideAfter: 2.5)
         }
         // inputChanged() runs through the change listener and restarts the session.
     }
@@ -5640,7 +6089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.showUpdateItem()
                 if problem == nil {
                     self.overlay.show("VoiceHitch \(release.version) is ready: choose Restart to Update in the menu",
-                                      color: .systemBlue, pulse: false, hideAfter: 5)
+                                      color: .systemBlue, hideAfter: 5)
                 }
             }
         }
@@ -5710,7 +6159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Quits this copy; a small script swaps in the new app and opens it.
     private func restartToUpdate() {
         guard updater.install() else {
-            overlay.show("Could not start the update", color: .systemOrange, pulse: false, hideAfter: 3)
+            overlay.show("Could not start the update", color: .systemOrange, hideAfter: 3)
             return
         }
         NSApp.terminate(nil)

@@ -106,9 +106,10 @@ uninstalling.
 ## Use
 
 1. Click into any text box.
-2. Hold Fn. Wait for the red "Recording…" pill, then speak. The words are
-   typed at your cursor as you speak. With Gemini the pill first says
-   "Connecting…" for about half a second; words spoken then are not heard.
+2. Hold Fn. Wait for the pill with the red glow, then speak. Its bars move with
+   your voice, and the words are typed at your cursor as you speak. With Gemini
+   the pill is first amber and says "Wait…" for about half a second; words spoken
+   then are not heard.
    With ChatGPT the words come a few at a time, one to two seconds later.
 3. Release Fn. About a second later the text is complete.
 
@@ -231,7 +232,7 @@ fails or takes more than 20 seconds (30 with Gemini or ChatGPT), the original te
 pasted.
 
 To get a polished version of what you said, tap Shift once while recording,
-either while holding Fn or in hands-free mode. The pill shows "· Rephrase", and
+either while holding Fn or in hands-free mode. The pill shows "✦ Rephrase", and
 a second tap turns it off again. When the recording stops, the app asks the same
 model (one call) to fix the grammar, drop filler words and make the text clear
 and professional, then pastes the result. For example, "so um I
