@@ -2533,6 +2533,18 @@ func runLogicChecks() -> Bool {
             while !waits.isEmpty { step() }
         }
     }
+    // Asking an app to report focus: a starting app does not answer at first.
+    func asking(answersOn: Int) -> (asked: Int, answered: Bool?) {
+        var asked = 0
+        var answered: Bool?
+        Focus.keepAsking(retries: 5, ask: { asked += 1; return asked == answersOn }, wait: { $0() },
+                         done: { answered = $0 })
+        return (asked, answered)
+    }
+    check("an app that answers is asked once", asking(answersOn: 1) == (1, true))
+    check("an app that is still starting is asked again", asking(answersOn: 3) == (3, true))
+    check("an app that never answers is asked 6 times", asking(answersOn: 0) == (6, false))
+
     var desk = Desk()
     var typer = desk.typer()
     typer.update("Hello.", held: nil)
@@ -2950,24 +2962,70 @@ enum Focus {
         "com.microsoft.edgemac", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
         "com.operasoftware.Opera",
     ]
+    /// Apps that took the request, or never answered it.
     private static var woken: Set<pid_t> = []
+    /// Apps that did not answer yet and are asked again shortly.
+    private static var waiting: Set<pid_t> = []
 
     /// Asks Chromium browsers and Electron apps (Slack, VS Code) to report focus.
     /// Both build that information only for screen readers, so without this they
     /// always answer "no value" and the focus check stays unsure. Called when an
-    /// app comes to the front and when recording starts, so the tree is ready by
-    /// the time the text is pasted. Once per process.
-    static func wake(_ app: NSRunningApplication?) {
-        guard let app, AXIsProcessTrusted(), app.processIdentifier != getpid(),
-              woken.insert(app.processIdentifier).inserted else { return }
+    /// app comes to the front, so the tree is ready by the time the text is
+    /// pasted. Once per process, unless `again` is set.
+    ///
+    /// An app that is still starting comes to the front before it can answer, and
+    /// the request is lost. So it is asked again every 2 seconds, up to 5 times.
+    static func wake(_ app: NSRunningApplication?, again: Bool = false) {
+        guard let app, AXIsProcessTrusted() else { return }
+        let pid = app.processIdentifier
+        guard pid != getpid(), !waiting.contains(pid), again || !woken.contains(pid) else { return }
+        waiting.insert(pid)
+        var tries = 0
+        keepAsking(retries: 5, ask: {
+            tries += 1
+            return app.isTerminated || requestFocusReports(from: app)
+        }, wait: { work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        }, done: { answered in
+            waiting.remove(pid)
+            woken.insert(pid)
+            if tries > 1, !app.isTerminated {
+                let name = app.bundleIdentifier ?? "unknown app"
+                log(answered ? "\(name) took the focus request on try \(tries)"
+                    : "\(name) did not answer the focus request after \(tries) tries")
+            }
+        })
+    }
+
+    /// Asks the app in front once more when no text box is known to have focus.
+    /// Called when a recording starts: an Electron app takes about 2 seconds to
+    /// turn its reports on, which is about when the first words come in.
+    static func wakeIfNoTextBox() {
+        wake(NSWorkspace.shared.frontmostApplication, again: !takesText(focusedRole()))
+    }
+
+    /// Asks until the answer is yes or the retries are used up.
+    static func keepAsking(retries: Int, ask: @escaping () -> Bool, wait: @escaping (@escaping () -> Void) -> Void,
+                           done: @escaping (Bool) -> Void) {
+        if ask() { return done(true) }
+        guard retries > 0 else { return done(false) }
+        wait { keepAsking(retries: retries - 1, ask: ask, wait: wait, done: done) }
+    }
+
+    /// False when the app gave no answer, as an app that is still starting does.
+    /// Any other error is an answer, for example "attribute unsupported".
+    private static func requestFocusReports(from app: NSRunningApplication) -> Bool {
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.5)
         // Electron apps; other apps answer "attribute unsupported".
-        AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let result = AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard result != .cannotComplete else { return false }
         // Chrome answers kAXErrorNotImplemented here but still turns the tree on.
         if let id = app.bundleIdentifier, chromiumBrowsers.contains(id) {
-            AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            return AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                != .cannotComplete
         }
+        return true
     }
 
     /// The focused element of the app in front. The system-wide query fails
@@ -3016,6 +3074,13 @@ enum Focus {
         "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.Warp-Stable", "co.zeit.hyper",
     ]
 
+    /// Whether the focused element is a text box.
+    private static func takesText(_ focus: (role: String?, editable: Bool, nothingFocused: Bool)) -> Bool {
+        if focus.editable { return true }
+        guard let role = focus.role else { return false }
+        return ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role)
+    }
+
     /// True only when a text box has focus for sure. Typing letters one by one
     /// needs this stronger answer than a paste does: on a list or a web page,
     /// a paste does nothing, but typed letters can fire the app's shortcuts.
@@ -3023,10 +3088,7 @@ enum Focus {
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let bundle, terminals.contains(bundle) { return true }
         let focus = focusedRole()
-        if focus.editable { return true }
-        if let role = focus.role, ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
-            return true
-        }
+        if takesText(focus) { return true }
         log("live typing off: no text box known to have focus (\(bundle ?? "unknown app"), role \(focus.role ?? "none"))")
         return false
     }
@@ -4487,7 +4549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .recording:
             showRecordingPill()
-            Focus.wake(NSWorkspace.shared.frontmostApplication)
+            Focus.wakeIfNoTextBox()
         case .transcribing:
             overlay.show("Transcribing…", color: .systemYellow, pulse: true)
         case .cancelling:
