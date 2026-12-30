@@ -29,6 +29,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import CoreAudio
 import ServiceManagement
+import Speech
 
 // MARK: - Configuration
 
@@ -2079,6 +2080,256 @@ struct PauseWatch {
     }
 }
 
+/// Tells speech from the room by its loudness. The recogniser knows English
+/// only; this notices words in other languages that it writes nothing for.
+struct RoomLevel {
+    /// The levels of the last 10 seconds. The quietest one is the room itself.
+    private var levels: [(time: Date, level: Double)] = []
+    private var wasLoud = false
+
+    /// True when this and the sound just before it are clearly louder than the room.
+    mutating func isSpeech(_ level: Double, at time: Date) -> Bool {
+        levels.append((time, max(level, -60)))
+        levels.removeAll { time.timeIntervalSince($0.time) > 10 }
+        let loud = level > (levels.map(\.level).min() ?? level) + 10
+        defer { wasLoud = loud }
+        return loud && wasLoud
+    }
+
+    /// The loudness in decibels; 0 is the loudest.
+    static func level(_ buffer: AVAudioPCMBuffer) -> Double {
+        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return -120 }
+        var sum: Float = 0
+        for i in 0..<Int(buffer.frameLength) { sum += samples[i * buffer.stride] * samples[i * buffer.stride] }
+        return 20 * log10(Double(sum / Float(buffer.frameLength)).squareRoot() + 1e-6)
+    }
+}
+
+/// Listens for "Hey Jarvis" with Apple's speech recogniser, on this Mac only.
+/// The words it hears are never logged or saved. Everything runs on the main
+/// queue; the recogniser itself is a separate process of macOS.
+final class WakeListener {
+    enum Problem: Equatable { case notAllowed, failed }
+
+    var onPhrase: () -> Void = {}
+    /// Someone speaks: the words heard so far changed, or it got clearly louder
+    /// than the room. Also called for the wake phrase itself.
+    var onSpeech: () -> Void = {}
+    /// The listener stopped itself.
+    var onProblem: (Problem) -> Void = { _ in }
+
+    private(set) var isRunning = false
+    /// False while it waits to try again after an error. Words spoken then are missed.
+    private(set) var isHearing = false
+
+    private static let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    static var isSupported: Bool { recognizer?.supportsOnDeviceRecognition ?? false }
+
+    /// How long to wait after this many errors in a row; nil means give up.
+    static func retryDelay(_ failures: Int) -> TimeInterval? {
+        failures <= 5 ? pow(2, Double(failures - 1)) : nil
+    }
+
+    /// A request cannot grow for ever, so a fresh one takes over after this time.
+    private let requestLife: TimeInterval = 50
+    /// This much sound is handed to the next request again, so that a phrase
+    /// spoken during the change is not cut in half.
+    private let replayed: TimeInterval = 1.5
+
+    private var engine: AVAudioEngine?
+    private var engineObserver: NSObjectProtocol?
+    private var fileTimer: Timer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    /// Counts requests, so that a late answer to an older one is ignored.
+    private var generation = 0
+    private var requestStarted = Date()
+    private var recent: [AVAudioPCMBuffer] = []
+    private var words = ""
+    private var room = RoomLevel()
+    private var failures = 0
+    private var phraseAt = Date.distantPast
+
+    static func requestPermission(_ done: @escaping (Bool) -> Void) {
+        SFSpeechRecognizer.requestAuthorization { status in
+            guard status == .authorized else { return DispatchQueue.main.async { done(false) } }
+            AVCaptureDevice.requestAccess(for: .audio) { granted in DispatchQueue.main.async { done(granted) } }
+        }
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return onProblem(.notAllowed) }
+        isRunning = true
+        failures = 0
+        log("listening for the wake phrase")
+        startEngine()
+    }
+
+    /// Hears a sound file instead of the microphone, at the speed of speech.
+    func start(file url: URL, ended: @escaping () -> Void) throws {
+        let file = try AVAudioFile(forReading: url)
+        let frames = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
+        isRunning = true
+        renew(replay: false)
+        fileTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames),
+                  (try? file.read(into: buffer, frameCount: frames)) != nil, buffer.frameLength > 0 else {
+                timer.invalidate()
+                return ended()
+            }
+            self?.feed(buffer)
+        }
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        isHearing = false
+        generation += 1
+        fileTimer?.invalidate()
+        stopEngine()
+        task?.cancel()
+        task = nil
+        request = nil
+        recent = []
+        log("no longer listening for the wake phrase")
+    }
+
+    private func startEngine() {
+        stopEngine()
+        room = RoomLevel()
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        // Without a microphone the format is empty, and a tap on it would crash.
+        guard format.sampleRate > 0, format.channelCount > 0 else { return retry("no microphone") }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self, weak engine] buffer, _ in
+            DispatchQueue.main.async {
+                guard let self, let engine, engine === self.engine else { return }
+                self.feed(buffer)
+            }
+        }
+        self.engine = engine
+        // macOS stops the engine when the microphone changes.
+        engineObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                guard let self, self.isRunning, engine === self.engine else { return }
+                self.startEngine()
+            }
+        }
+        do { try engine.start() } catch { return retry("the microphone did not start") }
+        renew(replay: false)
+    }
+
+    private func stopEngine() {
+        engineObserver.map(NotificationCenter.default.removeObserver)
+        engineObserver = nil
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+    }
+
+    private func feed(_ buffer: AVAudioPCMBuffer) {
+        guard isRunning else { return }
+        if room.isSpeech(RoomLevel.level(buffer), at: Date()) { onSpeech() }
+        request?.append(buffer)
+        recent.append(buffer)
+        let length = Double(buffer.frameLength) / buffer.format.sampleRate
+        while Double(recent.count) * length > replayed { recent.removeFirst() }
+        if isHearing, Date().timeIntervalSince(requestStarted) > requestLife { renew(replay: true) }
+    }
+
+    private func renew(replay: Bool) {
+        generation += 1
+        let mine = generation
+        task?.cancel()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.contextualStrings = ["Hey Jarvis"]
+        if replay { recent.forEach(request.append) } else { recent = [] }
+        self.request = request
+        requestStarted = Date()
+        words = ""
+        isHearing = true
+        task = Self.recognizer?.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self, self.isRunning, mine == self.generation else { return }
+                if let result {
+                    self.failures = 0
+                    self.heard(result.bestTranscription.formattedString)
+                    if result.isFinal, mine == self.generation { self.renew(replay: false) }
+                } else if let error = error as NSError? {
+                    self.recogniserFailed(error, generation: mine)
+                }
+            }
+        }
+    }
+
+    private func heard(_ text: String) {
+        guard text != words else { return }
+        words = text
+        onSpeech()
+        guard WakePhrase.isIn(text), Date().timeIntervalSince(phraseAt) > 1 else { return }
+        phraseAt = Date()
+        log("wake phrase heard")
+        renew(replay: false)
+        onPhrase()
+    }
+
+    private func recogniserFailed(_ error: NSError, generation mine: Int) {
+        // 1110 is "no speech detected", which is normal in a quiet room.
+        guard error.code == 1110 else { return retry("\(error.domain) \(error.code)") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            if self.isRunning, mine == self.generation { self.renew(replay: true) }
+        }
+    }
+
+    private func retry(_ reason: String) {
+        generation += 1
+        let mine = generation
+        isHearing = false
+        failures += 1
+        log("wake phrase: \(reason) (\(failures) in a row)")
+        guard let delay = Self.retryDelay(failures) else {
+            stop()
+            return onProblem(.failed)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard self.isRunning, mine == self.generation else { return }
+            if self.fileTimer != nil || self.engine?.isRunning == true { self.renew(replay: true) } else { self.startEngine() }
+        }
+    }
+}
+
+/// Plays a sound file into the listener and logs what it noticed, without the
+/// words. Run with `--wake-check <file>`, started as an app, because macOS
+/// gives the Speech Recognition permission to the app that was opened.
+func runWakeCheck(_ path: String) -> Never {
+    let listener = WakeListener()
+    var phrases = 0
+    var speech: [Date] = []
+    listener.onPhrase = { phrases += 1 }
+    listener.onSpeech = { speech.append(Date()) }
+    WakeListener.requestPermission { allowed in
+        guard allowed else { log("wake check: not allowed"); exit(1) }
+        do {
+            try listener.start(file: URL(fileURLWithPath: path)) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    let gap = zip(speech, speech.dropFirst()).map { $1.timeIntervalSince($0) }.max() ?? 0
+                    log("wake check: phrases \(phrases), speech \(speech.count), longest gap \(String(format: "%.1f", gap)) s")
+                    exit(0)
+                }
+            }
+        } catch { log("wake check: \(error.localizedDescription)"); exit(1) }
+    }
+    NSApplication.shared.run()
+    exit(1)
+}
+
 // MARK: - Updates
 
 /// Asks GitHub for the newest release.
@@ -2870,6 +3121,21 @@ func runLogicChecks() -> Bool {
     check("a pause of 2.1 s stops", watch.verdict(at: at(5.1)) == .stop)
     watch.recogniserLost()
     check("a lost recogniser is not a pause", watch.verdict(at: at(60)) == .keepGoing)
+
+    check("the recogniser is tried again after 1, 2, 4, 8 and 16 s, then given up",
+          (1...6).map(WakeListener.retryDelay) == [1, 2, 4, 8, 16, nil])
+
+    /// Whether each of these loudness levels, 0.1 s apart, counts as speech.
+    func loud(_ levels: [Double]) -> [Bool] {
+        var room = RoomLevel()
+        return levels.enumerated().map { room.isSpeech($1, at: at(Double($0) / 10)) }
+    }
+    check("a steady hum is not speech", !loud(Array(repeating: -30, count: 50)).contains(true))
+    check("speech over a hum is speech", loud([-40, -40, -25, -25, -25]) == [false, false, false, true, true])
+    check("a click is not speech", !loud([-50, -50, -10, -50, -50]).contains(true))
+    check("faint noise in a silent room is not speech", !loud([-120, -120, -52, -52, -52]).contains(true))
+    check("a hum that starts counts for 10 s at most",
+          loud([-50] + Array(repeating: -30, count: 120)).lastIndex(of: true).map { $0 <= 101 } == true)
 
     print(failures == 0 ? "logic checks: PASS" : "logic checks: \(failures) FAILED")
     return failures == 0
@@ -5234,6 +5500,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
 if CommandLine.arguments.contains("--logic-check") {
     exit(runLogicChecks() ? 0 : 1)
+}
+if let flag = CommandLine.arguments.firstIndex(of: "--wake-check"), CommandLine.arguments.count > flag + 1 {
+    runWakeCheck(CommandLine.arguments[flag + 1])
 }
 if CommandLine.arguments.contains("--fix-check") {
     runFixCheck()

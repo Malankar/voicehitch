@@ -127,10 +127,10 @@ room and long daily use are not measured.
 - **Bluetooth headsets.** An open microphone usually switches a headset such as
   AirPods to call quality, so music sounds worse all the time (from memory, to
   be tested). If so, the menu shows a hint to choose the Mac's own microphone.
-- **Other languages.** The recogniser is set to US English. If it hears no
-  words in Marathi or Hindi speech, the 2-second stop would fire too early. This
-  is tested early in the build. If it fails, loudness is added as a second sign
-  of speech.
+- **Other languages.** The recogniser is set to US English. A Hindi test clip
+  gave gaps of up to 1.9 seconds between its words, too close to the limit. So
+  sound that is clearly louder than the room (10 dB, for about 0.2 seconds)
+  counts as speech too. The longest gap was then 0.3 seconds.
 - **People talking nearby.** Their words count as speech, so the recording may
   not stop by itself. The key and the 5-minute limit still stop it.
 - **Two programs on one microphone.** The provider records while
