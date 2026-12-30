@@ -2,7 +2,7 @@
 
 Date: 2026-12-30. Status: approved and built (0.12.0).
 
-Changed after the first use: the pause is 30 seconds, not 2, because the
+Changed after the first use: the pause is 5 seconds, not 2, because the
 recording stopped while the user was thinking. The wait for the first word is 10
 seconds, not 5. The numbers below are the original ones.
 

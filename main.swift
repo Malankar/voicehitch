@@ -2064,7 +2064,7 @@ struct PauseWatch {
 
     /// A dictation ends this long after its last word. Long, because people
     /// stop to think; the key ends it at once.
-    static let pause: TimeInterval = 30
+    static let pause: TimeInterval = 5
     /// It is thrown away when no word comes within this time.
     static let firstWord: TimeInterval = 10
 
@@ -3164,8 +3164,8 @@ func runLogicChecks() -> Bool {
     check("9.9 s without a first word goes on", watch.verdict(at: at(9.9)) == .keepGoing)
     check("10.1 s without a first word is nothing", watch.verdict(at: at(10.1)) == .heardNothing)
     watch.wordHeard(at: at(3))
-    check("a pause of 29.9 s to think goes on", watch.verdict(at: at(32.9)) == .keepGoing)
-    check("a pause of 30.1 s stops", watch.verdict(at: at(33.1)) == .stop)
+    check("a pause of 4.9 s to think goes on", watch.verdict(at: at(7.9)) == .keepGoing)
+    check("a pause of 5.1 s stops", watch.verdict(at: at(8.1)) == .stop)
     watch.recogniserLost()
     check("a lost recogniser is not a pause", watch.verdict(at: at(60)) == .keepGoing)
 
@@ -3176,10 +3176,10 @@ func runLogicChecks() -> Bool {
     check("errors far apart never add up", (0..<20).allSatisfy { retries.failed(at: at(Double($0) * 90)) == 1 })
     watch = PauseWatch(listeningSince: t0)
     watch.providerHeard(at: at(3))
-    check("words that only the provider hears count", watch.verdict(at: at(32.9)) == .keepGoing && watch.verdict(at: at(33.1)) == .stop)
+    check("words that only the provider hears count", watch.verdict(at: at(7.9)) == .keepGoing && watch.verdict(at: at(8.1)) == .stop)
     watch.wordHeard(at: at(4))
     watch.providerHeard(at: at(5.5))
-    check("late words of the provider do not delay the stop", watch.verdict(at: at(34.1)) == .stop)
+    check("late words of the provider do not delay the stop", watch.verdict(at: at(9.1)) == .stop)
     watch = PauseWatch(listeningSince: t0)
     watch.wordHeard(at: at(0.6))
     check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(10.1)) == .heardNothing)
