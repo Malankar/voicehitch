@@ -1,0 +1,14 @@
+#!/bin/bash
+
+# omarchy:summary=Record dictation using VoiceHitch
+# omarchy:args=<start|stop|toggle>
+
+case "${1:-}" in
+  start|toggle) exec voicehitch "$1" ;;
+  stop)
+    # Omarchy also calls this to switch away from VoiceHitch, running or not.
+    systemctl --user is-active --quiet voicehitch.service || exit 0
+    exec voicehitch stop
+    ;;
+  *) echo "Usage: omarchy dictation voicehitch <start|stop|toggle>" >&2; exit 1 ;;
+esac
