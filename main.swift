@@ -2058,13 +2058,54 @@ enum WakePhrase {
     }
 }
 
+/// "That's it, Jarvis" ends a dictation at once.
+enum EndPhrase {
+    static func isAtEnd(_ text: String) -> Bool {
+        let words = LastWords.split(text)
+        guard let name = words.last, name.hasPrefix("jarvis") else { return false }
+        let before = Array(words.dropLast())
+        return before.suffix(2) == ["thats", "it"] || before.suffix(3) == ["that", "is", "it"]
+    }
+
+    /// The text without the phrase. The provider may write the name in another
+    /// way or miss it, so any one word after "that's it" goes too. Only for a
+    /// dictation that the phrase ended.
+    static func removed(from text: String) -> String {
+        text.replacingOccurrences(
+            of: "[\\s,;:–—-]*\\bthat(['’]?s| is) it\\b[\\s,.!–—-]*([\\w'’]+)?[\\s.!?]*$",
+            with: "", options: [.regularExpression, .caseInsensitive])
+    }
+}
+
+/// Tells from the last words whether someone stopped in the middle of a sentence.
+enum LastWords {
+    /// Words that hardly ever end a sentence. Words such as "on" and "in" are not
+    /// here, because "turn it on" is complete.
+    private static let unfinished: Set<String> = [
+        "and", "but", "or", "because", "so", "if", "unless", "although", "whether", "than",
+        "the", "a", "an", "my", "your", "our", "their", "of", "to", "with", "from", "into",
+        "um", "umm", "uh", "uhm", "erm", "er", "hmm",
+    ]
+
+    static func split(_ text: String) -> [String] {
+        text.lowercased().filter { $0 != "'" && $0 != "’" }.split { !$0.isLetter }.map(String.init)
+    }
+
+    static func areUnfinished(_ text: String) -> Bool {
+        split(text).last.map(unfinished.contains) ?? false
+    }
+}
+
 /// Decides when a dictation that was started by voice is over.
 struct PauseWatch {
     enum Verdict { case keepGoing, stop, heardNothing }
 
-    /// A dictation ends this long after its last word. Long, because people
-    /// stop to think; the key ends it at once.
+    /// A dictation ends this long after its last word.
     static let pause: TimeInterval = 5
+    /// The same after words such as "because", which ask for more.
+    static let thinkingPause: TimeInterval = 15
+    /// The pill counts down this long before the end.
+    static let countdown: TimeInterval = 3
     /// It is thrown away when no word comes within this time.
     static let firstWord: TimeInterval = 10
 
@@ -2074,6 +2115,7 @@ struct PauseWatch {
     private let listeningSince: Date
     private var lastWord: Date?
     private var recogniserHeard = false
+    private var isThinking = false
     private(set) var lost = false
 
     init(listeningSince: Date) { self.listeningSince = listeningSince }
@@ -2085,6 +2127,9 @@ struct PauseWatch {
         }
     }
 
+    /// The words the recogniser has written so far.
+    mutating func textHeard(_ text: String) { isThinking = LastWords.areUnfinished(text) }
+
     /// The provider sent words. They can come seconds late, so they count only
     /// while the recogniser has noticed nothing.
     mutating func providerHeard(at time: Date) {
@@ -2095,9 +2140,21 @@ struct PauseWatch {
     /// and the time limit end the dictation.
     mutating func recogniserLost() { lost = true }
 
+    /// The time until the pause ends the dictation, once there was a word.
+    private func timeLeft(at time: Date) -> TimeInterval? {
+        guard !lost, let lastWord else { return nil }
+        return (isThinking ? Self.thinkingPause : Self.pause) - time.timeIntervalSince(lastWord)
+    }
+
+    /// The seconds to show in the pill, or nil while the end is not near.
+    func secondsLeft(at time: Date) -> Int? {
+        guard let left = timeLeft(at: time), left > 0, left <= Self.countdown else { return nil }
+        return Int(left.rounded(.up))
+    }
+
     func verdict(at time: Date) -> Verdict {
         if lost { return .keepGoing }
-        if let lastWord { return time.timeIntervalSince(lastWord) >= Self.pause ? .stop : .keepGoing }
+        if let left = timeLeft(at: time) { return left <= 0 ? .stop : .keepGoing }
         return time.timeIntervalSince(listeningSince) >= Self.firstWord ? .heardNothing : .keepGoing
     }
 }
@@ -2150,6 +2207,8 @@ final class WakeListener {
     /// Someone speaks: the words heard so far changed, or it got clearly louder
     /// than the room. Also called for the wake phrase itself.
     var onSpeech: () -> Void = {}
+    /// The words heard so far changed.
+    var onWords: (String) -> Void = { _ in }
     /// The listener stopped itself.
     var onProblem: (Problem) -> Void = { _ in }
 
@@ -2297,7 +2356,7 @@ final class WakeListener {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["Hey Jarvis"]
+        request.contextualStrings = ["Hey Jarvis", "That's it, Jarvis"]
         if replay { recent.forEach(request.append) } else { recent = [] }
         self.request = request
         requestStarted = Date()
@@ -2320,6 +2379,7 @@ final class WakeListener {
         guard text != words else { return }
         words = text
         onSpeech()
+        onWords(text)
         guard WakePhrase.isIn(text), Date().timeIntervalSince(phraseAt) > 1 else { return }
         phraseAt = Date()
         log("wake phrase heard")
@@ -2360,14 +2420,28 @@ func runWakeCheck(_ path: String) -> Never {
     var phrases = 0
     var speech: [Date] = []
     listener.onPhrase = { phrases += 1 }
-    listener.onSpeech = { speech.append(Date()) }
+    var latest = ""
+    var ends = 0
+    /// For each pause of 2 seconds or more: did the words before it sound unfinished?
+    var pauses: [String] = []
+    listener.onSpeech = {
+        if let last = speech.last, Date().timeIntervalSince(last) >= 2 {
+            pauses.append(LastWords.areUnfinished(latest) ? "unfinished" : "complete")
+        }
+        speech.append(Date())
+    }
+    listener.onWords = { text in
+        if EndPhrase.isAtEnd(text), !EndPhrase.isAtEnd(latest) { ends += 1 }
+        latest = text
+    }
     WakeListener.requestPermission { allowed in
         guard allowed else { log("wake check: not allowed"); exit(1) }
         do {
             try listener.start(file: URL(fileURLWithPath: path)) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     let gap = zip(speech, speech.dropFirst()).map { $1.timeIntervalSince($0) }.max() ?? 0
-                    log("wake check: phrases \(phrases), speech \(speech.count), longest gap \(String(format: "%.1f", gap)) s")
+                    log("wake check: phrases \(phrases), speech \(speech.count), longest gap \(String(format: "%.1f", gap)) s, "
+                        + "end phrases \(ends), pauses \(pauses)")
                     exit(0)
                 }
             }
@@ -3183,6 +3257,37 @@ func runLogicChecks() -> Bool {
     watch = PauseWatch(listeningSince: t0)
     watch.wordHeard(at: at(0.6))
     check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(10.1)) == .heardNothing)
+    for text in ["fix it because", "open the", "and, um", "I want to"] {
+        check("\"\(text)\" is unfinished", LastWords.areUnfinished(text))
+    }
+    for text in ["when I press Enter", "turn it on", "I saw the band", ""] {
+        check("\"\(text)\" is complete", !LastWords.areUnfinished(text))
+    }
+    watch = PauseWatch(listeningSince: t0)
+    watch.wordHeard(at: at(3))
+    watch.textHeard("it fails because")
+    check("a pause of 14.9 s after \"because\" goes on", watch.verdict(at: at(17.9)) == .keepGoing)
+    check("a pause of 15.1 s after \"because\" stops", watch.verdict(at: at(18.1)) == .stop)
+    check("the countdown covers the last 3 s", [14.9, 15.1, 16.1, 17.1, 18.1].map { watch.secondsLeft(at: at($0)) } == [nil, 3, 2, 1, nil])
+    watch.wordHeard(at: at(17))
+    watch.textHeard("it fails because the page is empty")
+    check("a new word ends the countdown", watch.secondsLeft(at: at(17.5)) == nil)
+    check("a complete sentence gets the short pause again", watch.verdict(at: at(21.9)) == .keepGoing && watch.verdict(at: at(22.1)) == .stop)
+    for text in ["fix the bug that's it Jarvis", "That’s it, Jarvis.", "that is it jarvis"] {
+        check("\"\(text)\" ends the dictation", EndPhrase.isAtEnd(text))
+    }
+    for text in ["that's it", "I asked Jarvis", "that's it Jarvis but wait", "is it Jarvis", ""] {
+        check("\"\(text)\" does not end the dictation", !EndPhrase.isAtEnd(text))
+    }
+    for (text, rest) in [("Fix the bug. That's it, Jarvis.", "Fix the bug."), ("fix the bug, that’s it Travis", "fix the bug"),
+                         ("Fix the bug. That is it.", "Fix the bug."), ("That's it, Jarvis.", ""),
+                         ("That's it for today. Fix the bug.", "That's it for today. Fix the bug.")] {
+        check("the end phrase is taken out of \"\(text)\"", EndPhrase.removed(from: text) == rest)
+    }
+    end = ended("Fix the bug. That's it, Jarvis.", "Fix the bug.")
+    check("a typed end phrase is deleted", end.desk.box == "Fix the bug.")
+    end = ended("That's it, Jarvis.", "")
+    check("a typed end phrase alone is deleted", end.desk.box.isEmpty)
     /// Whether each of these loudness levels, 0.1 s apart, counts as speech.
     func loud(_ levels: [Double]) -> [Bool] {
         var room = RoomLevel()
@@ -4503,6 +4608,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pauseWatch: PauseWatch?
     private var pauseTimer: Timer?
     private var heardNothing = false
+    /// The seconds the pill counts down before a pause ends the dictation.
+    private var pauseCountdown: Int?
+    /// "That's it, Jarvis" ended the dictation, so it is taken out of the text.
+    private var endedByPhrase = false
     private var screenLocked = false
     private var asleep = false
     /// A lone tap of Shift during a recording marks it for rephrasing; a second tap unmarks it.
@@ -4859,6 +4968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func newDictation() {
         recordingsStarted += 1
         rephraseNext = false
+        endedByPhrase = false
         shiftDownAt = nil
         typer = LiveTyper(enabled: Settings.liveTyping && AXIsProcessTrusted() && polishing == 0)
     }
@@ -4878,7 +4988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if left <= 0 {
             log("hands-free limit reached; stopping")
             stopHandsFree()
-        } else if left <= 30, session.state == .recording {
+        } else if left <= 30, session.state == .recording, pauseCountdown == nil {
             overlay.show("Hands-free: tap \(handsFreeLabel) to stop (\(Int(left.rounded(.up)))s left)"
                          + (rephraseNext ? " · Rephrase" : ""),
                          color: .systemRed, pulse: true)
@@ -4890,6 +5000,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setUpWakePhrase() {
         wakeListener.onPhrase = { [weak self] in self?.wakePhraseHeard() }
         wakeListener.onSpeech = { [weak self] in self?.pauseWatch?.wordHeard(at: Date()) }
+        wakeListener.onWords = { [weak self] text in
+            guard let self, self.pauseWatch != nil else { return }
+            self.pauseWatch?.textHeard(text)
+            guard EndPhrase.isAtEnd(text) else { return }
+            log("end phrase heard; stopping")
+            self.endedByPhrase = true
+            self.stopHandsFree()
+        }
         wakeListener.onProblem = { [weak self] problem in
             guard let self else { return }
             self.pauseWatch?.recogniserLost()
@@ -4994,11 +5112,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             session.cancelRecording()
             heardNothing = false
         case .keepGoing, nil:
-            break
+            let left = pauseWatch?.secondsLeft(at: Date())
+            guard left != pauseCountdown else { return }
+            pauseCountdown = left
+            if session.state == .recording { showRecordingPill() }
         }
     }
 
     private func voiceDictationEnded() {
+        pauseCountdown = nil
         pauseTimer?.invalidate()
         pauseTimer = nil
         pauseWatch = nil
@@ -5015,9 +5137,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var recordingText: String {
         guard session.isListening else { return "Connecting… speak when this turns red" }
+        if let pauseCountdown {
+            return "Stopping in \(pauseCountdown) s. Speak to go on" + (rephraseNext ? " · Rephrase" : "")
+        }
         return (mode == .handsFree
             ? "Hands-free: tap \(handsFreeLabel) to stop"
-                + (startedByVoice && pauseWatch?.lost != true ? ", or pause for \(Int(PauseWatch.pause)) s" : "")
+                + (startedByVoice && pauseWatch?.lost != true ? ", or stop speaking" : "")
             : "Recording… release \(hotKeyLabel) to stop")
             + (rephraseNext ? " · Rephrase" : "")
     }
@@ -5116,7 +5241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func deliver(_ text: String?) {
+    private func deliver(_ heard: String?) {
+        let text = endedByPhrase ? heard.map(EndPhrase.removed) : heard
+        endedByPhrase = false
         let wantsRephrase = rephraseNext
         rephraseNext = false
         let dictation = recordingsStarted
@@ -5126,7 +5253,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log("typed \(typer.typed.count) characters while speaking (\(typer.freeze)), "
                 + "dictation key \(Settings.dictationKey.rawValue)")
         }
-        guard let text else {
+        // Only the end phrase was said: there is nothing to paste, but the phrase
+        // may have been typed live.
+        if text?.isEmpty == true, let typer, !typer.typed.isEmpty {
+            place("", dictation: dictation, typer: typer)
+            return
+        }
+        guard let text, !text.isEmpty else {
             if let typed = typer?.typed, !typed.isEmpty {
                 // No transcript came, but the words were typed while they were spoken.
                 lastTranscript = typed

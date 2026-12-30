@@ -148,9 +148,14 @@ You can also start hands-free mode with your voice. Turn on
 
 1. Say "Hey Jarvis" and wait for the red pill. You also hear a short sound.
 2. Speak, for example "the login page shows an error when I press Enter".
-3. Tap Fn to stop. The text is then completed. Without a tap, the recording stops
-   5 seconds after your last word, so you can pause to think. If you say nothing
-   for 10 seconds after the sound, the recording is thrown away.
+3. Say "That's it, Jarvis" or tap Fn to stop at once. The text is then completed,
+   without the words "That's it, Jarvis".
+
+You can also just stop speaking. The recording then stops 5 seconds after your
+last word. If your last word asks for more, such as "because", "and" or "um", it
+waits 15 seconds, so you can think. The pill counts down the last 3 seconds;
+speak to go on. If you say nothing for 10 seconds after the sound, the recording
+is thrown away.
 
 Some things to know about "Hey Jarvis":
 
@@ -161,7 +166,10 @@ Some things to know about "Hey Jarvis":
 - Words spoken before the red pill are not typed.
 - People talking or music near you count as speech, so the recording may not
   stop by itself. Tap Fn then.
-- Hands-free mode started with a key does not stop on a pause.
+- The longer wait and "That's it, Jarvis" work in English only. In other
+  languages every pause is 5 seconds.
+- Hands-free mode started with a key does not stop on a pause or on "That's it,
+  Jarvis".
 
 When a text box has focus, the text is pasted and nothing else appears. If the
 app does not tell macOS what has focus (some terminals and other apps), the

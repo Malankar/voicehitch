@@ -6,6 +6,19 @@ Changed after the first use: the pause is 5 seconds, not 2, because the
 recording stopped while the user was thinking. The wait for the first word is 10
 seconds, not 5. The numbers below are the original ones.
 
+Added after 0.12.2: the pause depends on the last words.
+
+- After a word that hardly ever ends a sentence ("because", "and", "um") the
+  recording waits 15 seconds, otherwise 5. A fixed word list decides, not an AI:
+  it adds no delay and can be tested. It knows English only.
+- The pill counts down the last 3 seconds, because a complete sentence does not
+  show whether the user wants to add another one.
+- "That's it, Jarvis" stops at once and is taken out of the text.
+
+Test with Apple's recogniser and 6 computer voices: 6 of 6 end phrases heard, and
+all pauses after complete and unfinished sentences told apart. Not tested with a
+real voice when this was written.
+
 ## Why
 
 The user wants to start dictation by voice, like "Okay Google" on a phone,
