@@ -81,15 +81,15 @@ class ScreenTests(unittest.TestCase):
             by_byte.feed(bytes([byte]))
         self.assertEqual(by_byte.lines, screen(finished).lines)
 
-    def test_claude_status(self):
+    def test_claude_box(self):
         def box(text, cursor):
-            return screen(f"▐▛███▛█\r\n{RULE}\r\n{text}\r\n{RULE}\r\n  auto mode on\x1b[?25{cursor}").claude_status()
+            return screen(f"▐▛███▛█\r\n{RULE}\r\n{text}\r\n{RULE}\r\n  auto mode on\x1b[?25{cursor}").claude_box()
 
-        self.assertEqual(box("❯\xa0▁", "l"), "recording")
-        self.assertEqual(box("❯\xa0And so, my\r\n  fellow▆", "l"), "recording")
-        self.assertEqual(box("❯\xa0And so, my fellow", "h"), "idle")
-        self.assertEqual(box("❯\xa0Try it", "l"), "idle")
-        self.assertIsNone(screen("▐▛███▛█").claude_status())
+        self.assertEqual(box("❯\xa0▁", "l"), ("", "recording"))
+        self.assertEqual(box("❯\xa0And so, my\r\n  fellow▆", "l"), ("And so, my fellow", "recording"))
+        self.assertEqual(box("❯\xa0And so, my fellow", "h")[1], "idle")
+        self.assertEqual(box("❯\xa0Try it", "l")[1], "idle")
+        self.assertIsNone(screen("▐▛███▛█").claude_box())
 
     def test_gemini_box_text(self):
         self.assertEqual(screen(gemini("", "> one\r\n  two") + TO_BOX + "\x1b[3C").gemini_box(), ("one two", "idle"))
@@ -178,7 +178,7 @@ if mode == "trust":
         sys.exit()
 rule = "─" * 110
 def draw():
-    box = "\x1b[?25l▅" if recording else "\x1b[?25h"
+    box = f"\x1b[?25lhearing {count}▅" if recording else "\x1b[?25h"
     os.write(1, f"\x1b[H\x1b[J▐▛███▛█\r\n{rule}\r\n❯ {box}\r\n{rule}".encode())
 def switch(on):
     global recording, since, count
@@ -230,9 +230,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.log = bin_dir / "log"
         os.environ["FAKE_LOG"] = str(self.log)
         os.environ["PATH"] = f"{bin_dir}:{path}"
-        self.heard, self.states = [], []
+        self.heard, self.states, self.words = [], [], []
         self.session = vh.Session(vh.Provider.CLAUDE, lambda: self.states.append(self.session.state),
-                                  lambda text, reason: self.heard.append(text))
+                                  lambda text, reason: self.heard.append(text), self.words.append)
 
     async def asyncTearDown(self):
         self.session.stop()
@@ -252,7 +252,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1)
         session.end()
         await self.reach(vh.State.READY)
-        self.assertEqual(self.heard, ["dictation 1"])
+        self.assertEqual((self.heard, self.words), (["dictation 1"], ["hearing 1"]))
 
         # A tap is thrown away, and a press that follows at once still records.
         # The first tap ends before the tool was told to record, the second after.
@@ -367,6 +367,34 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         daemon.session.state = vh.State.TRANSCRIBING
         daemon.command("start")
         self.assertTrue(daemon.rephrase_next)
+
+
+    async def test_live_words(self):
+        """Words go to fcitx5 while recording, and are gone before the paste."""
+        bin_dir = Path(tempfile.mkdtemp(dir=ROOT))
+        log = bin_dir / "log"
+        for name in ("busctl", "hyprctl", "wl-copy", "wl-paste", "omarchy-osd", "omarchy-shell", "notify-send"):
+            (bin_dir / name).write_text(f'#!/bin/bash\necho "{name} ${{*: -1}}" >>{log}\n[[ {name} == hyprctl ]] && echo \'"address"\'\ntrue\n')
+            (bin_dir / name).chmod(0o755)
+        path = os.environ["PATH"]
+        self.addCleanup(os.environ.update, PATH=path)
+        os.environ["PATH"] = f"{bin_dir}:{path}"
+        daemon = vh.Daemon()
+        daemon.session = FakeSession(vh.State.READY)
+        words = asyncio.create_task(daemon.desktop.show_words())
+        for text in ("Can you", "इस code को", "-x " + "é" * 1000):
+            daemon.heard(text)
+            await asyncio.sleep(0.2)
+        await daemon.finish("Can you check", False)
+        daemon.settings.live = False
+        daemon.heard("not shown")
+        await asyncio.sleep(0.1)
+        words.cancel()
+        calls = log.read_text().splitlines()
+        shown = [line.removeprefix("busctl ") for line in calls if line.startswith("busctl")]
+        self.assertEqual((shown[0], len(shown), shown[1][:2], shown[2]), ("Can you", 3, "…é", ""))
+        self.assertLess(len(shown[1].encode()), 2000)
+        self.assertLess(calls.index("busctl "), calls.index("hyprctl o.universal_paste"))
 
 
 class ClipboardTests(unittest.IsolatedAsyncioTestCase):

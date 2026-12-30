@@ -44,6 +44,8 @@ SOCKET = RUNTIME / "socket"
 # One per process, so the self-test can run beside the daemon.
 TRANSCRIPT = RUNTIME / f"transcript-{os.getpid()}"
 SESSION_DIR = STATE / "session"
+# What the icon in Omarchy's bar shows. Never a transcript.
+BAR = STATE / "bar.json"
 
 # Recordings shorter than this are treated as accidental and cancelled.
 MIN_RECORDING = 0.7
@@ -187,11 +189,13 @@ class Settings:
         names = [provider.value for provider in Provider]
         self.provider = Provider(saved["provider"]) if saved.get("provider") in names else Provider.CLAUDE
         self.translate = saved.get("translate") is True
+        self.live = saved.get("live") is not False
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"provider": self.provider.value, "translate": self.translate}, indent=2) + "\n")
+        temporary.write_text(json.dumps({"provider": self.provider.value, "translate": self.translate,
+                                         "live": self.live}, indent=2) + "\n")
         temporary.replace(self.path)
 
 
@@ -367,15 +371,18 @@ class Screen:
     def lines(self):
         return ["".join(cells).rstrip(" ") for cells in self.cells]
 
-    def claude_status(self):
-        """"recording" or "idle", or None without a prompt box. While Claude Code
-        records, a level meter follows the last word in the box."""
+    def claude_box(self):
+        """The text in the prompt box and the recording status ("idle" or
+        "recording"), or None without a box. While Claude Code records, a level
+        meter follows the last word, and only then the text is what it heard."""
         lines = self.lines
         rules = [index for index, line in enumerate(lines) if line.startswith("─" * 20)]
         if len(rules) < 2:
             return None
-        meter = any("▁" <= character <= "█" for line in lines[rules[-2] + 1:rules[-1]] for character in line)
-        return "recording" if meter and self.cursor_hidden else "idle"
+        box = lines[rules[-2] + 1:rules[-1]]
+        meter = any("▁" <= character <= "█" for line in box for character in line)
+        text = " ".join(part for part in (line[2:].rstrip("▁▂▃▄▅▆▇█ ") for line in box) if part)
+        return text, "recording" if meter and self.cursor_hidden else "idle"
 
     def gemini_box(self):
         """The text in the prompt box and the recording status ("idle",
@@ -477,11 +484,13 @@ async def sign_in_problem(provider, tool):
 class Session:
     ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-B]|\x1b[=>78]")
 
-    def __init__(self, provider, on_state, on_transcript, voice=True):
+    def __init__(self, provider, on_state, on_transcript, on_words=lambda words: None, voice=True):
         self.provider = provider
         self.on_state = on_state
         # Called with the transcript (None when nothing was captured) and a reason or None.
         self.on_transcript = on_transcript
+        # Called while recording, with everything heard so far, each time that changes.
+        self.on_words = on_words
         self.voice = voice
         self.state = State.STOPPED
         # Why the session is not usable, for the user.
@@ -760,12 +769,13 @@ class Session:
             self._set(State.CANCELLING)
             self._run_step(self._throw_away())
 
-    def _voice_status(self):
-        """What the tool itself says about the recording, or None when that is not clear."""
+    def _box(self):
+        """The text in the prompt box and what the tool itself says about the
+        recording. The status is None when that is not clear."""
         if self.provider is Provider.CLAUDE:
-            return self.screen.claude_status()
+            return self.screen.claude_box() or ("", None)
         box = self.screen.gemini_box()
-        return box[1] if box and not self.screen.cursor_hidden else None
+        return box if box and not self.screen.cursor_hidden else ("", None)
 
     async def _record(self):
         TRANSCRIPT.unlink(missing_ok=True)
@@ -777,13 +787,16 @@ class Session:
         self.output = b""
         self._write(self.provider.record_key)
         self.key_sent = True
-        recorded = False
+        recorded, heard = False, ""
         idle_since = time.monotonic()
         while True:
             await asyncio.sleep(0.1)
-            status = self._voice_status()
+            words, status = self._box()
             if status == "recording":
                 recorded = True
+                if words != heard:
+                    heard = words
+                    self.on_words(words)
                 # Words that arrive now are from a recording that was thrown away.
                 TRANSCRIPT.unlink(missing_ok=True)
                 if not self.listening:
@@ -810,7 +823,7 @@ class Session:
         await asyncio.sleep(max(0.15, 0.6 - (time.monotonic() - self.recording_since)))
         for _ in range(3):
             for _ in range(20):
-                status = self._voice_status()
+                status = self._box()[1]
                 if status in ("idle", "finishing"):
                     return
                 if status:
@@ -820,7 +833,7 @@ class Session:
             self._write(key)
             for _ in range(20):
                 await asyncio.sleep(0.05)
-                if self._voice_status() in ("idle", "finishing"):
+                if self._box()[1] in ("idle", "finishing"):
                     return
         raise RuntimeError("the recording did not stop")  # Ends the tool, and so the recording.
 
@@ -976,6 +989,39 @@ class Desktop:
         self.changed = asyncio.Event()
         self.pasting = asyncio.Lock()
         self.notification = None
+        self.words = ""
+        self.words_changed = asyncio.Event()
+        self.words_shown = False
+        self.words_lock = asyncio.Lock()
+
+    def live(self, words):
+        """Shows words in the text box with focus, until the next ones."""
+        self.words = words
+        self.words_changed.set()
+
+    async def show_words(self):
+        """Hands the newest words to VoiceHitch's add-on in fcitx5, one call at a time."""
+        while True:
+            await self.words_changed.wait()
+            self.words_changed.clear()
+            await self._send_words()
+
+    async def clear_words(self):
+        """Takes the words out of the text box. They are gone when this returns."""
+        self.words = ""
+        await self._send_words()
+
+    async def _send_words(self):
+        async with self.words_lock:
+            words = self.words
+            if not words and not self.words_shown:
+                return
+            # One Wayland message has room for about 4,000 bytes, so only the end of a long text is shown.
+            if len(words.encode()) > 1500:
+                words = "…" + words.encode()[-1500:].decode(errors="ignore")
+            code, _ = await run(["busctl", "--user", "--timeout=2", "--", "call", "org.fcitx.Fcitx5", "/voicehitch",
+                                 "io.github.malankar.VoiceHitch.LiveText", "Show", "s", words])
+            self.words_shown = code == 0 and bool(words)
 
     def show(self, message, icon="microphone", seconds=0):
         """Shows a few words, until the next ones when `seconds` is 0. Omarchy's
@@ -1055,6 +1101,7 @@ class Desktop:
         """Pastes the text into the window in front and puts the old clipboard
         back. False when it could only be copied, or None when not even that."""
         async with self.pasting:
+            await self.clear_words()
             window = await run(["hyprctl", "activewindow", "-j"])
             can_paste = window[0] == 0 and b'"address"' in window[1]
             saved = await self.clipboard() if can_paste else None
@@ -1083,7 +1130,7 @@ class Daemon:
     def __init__(self):
         self.settings = Settings()
         self.desktop = Desktop()
-        self.session = Session(self.settings.provider, self.render, self.transcribed)
+        self.session = Session(self.settings.provider, self.render, self.transcribed, self.heard)
         self.hands_free = False
         self.limit = None
         self.rephrase_next = False
@@ -1094,6 +1141,9 @@ class Daemon:
     def render(self):
         """Shows the session's state."""
         session, show = self.session, self.desktop.show
+        self.update_bar()
+        if session.state in (State.CANCELLING, State.STARTING, State.STOPPED, State.FAILED):
+            self.desktop.live("")
         if session.state is not State.RECORDING and self.limit:
             self.limit.cancel()
             self.limit = None
@@ -1114,6 +1164,22 @@ class Daemon:
             self.spawn(self.desktop.tell(session.problem))
         elif session.state in (State.STARTING, State.STOPPED):
             self.desktop.hide()  # A recording may have been cut off.
+
+    def update_bar(self):
+        """Tells the icon in Omarchy's bar."""
+        recording = self.session.state is State.RECORDING
+        BAR.parent.mkdir(parents=True, exist_ok=True)
+        temporary = BAR.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"state": self.session.state.value,
+                                         "handsFree": recording and self.hands_free,
+                                         "rephrase": recording and self.rephrase_next}))
+        temporary.replace(BAR)
+
+    def heard(self, words):
+        # Other scripts take a different number of terminal cells than letters, so the
+        # words read from the hidden screen would be wrong.
+        if self.settings.live and not needs_translation(words):
+            self.desktop.live(words)
 
     def begin(self, hands_free):
         if self.session.state in (State.READY, State.CANCELLING):
@@ -1161,6 +1227,11 @@ class Daemon:
                 self.settings.translate = values[0] == "on"
                 self.settings.save()
             return "on" if self.settings.translate else "off"
+        elif name == "live":
+            if values:
+                self.settings.live = values[0] == "on"
+                self.settings.save()
+            return "on" if self.settings.live else "off"
         elif name == "last":
             return self.last or ""
         elif name == "status":
@@ -1168,6 +1239,8 @@ class Daemon:
         return "ok"
 
     def transcribed(self, text, reason):
+        if not text:
+            self.desktop.live("")
         if text:
             self.last = text
             self.spawn(self.finish(text, self.rephrase_next))
@@ -1224,7 +1297,7 @@ class Daemon:
         done = asyncio.Event()
         for number in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_running_loop().add_signal_handler(number, done.set)
-        messages = asyncio.create_task(self.desktop.show_messages())
+        messages = asyncio.gather(self.desktop.show_messages(), self.desktop.show_words())
         server = await asyncio.start_unix_server(self.answer, SOCKET)
         self.session.start()
         await done.wait()
@@ -1232,6 +1305,7 @@ class Daemon:
         self.session.stop()
         messages.cancel()
         await asyncio.gather(messages, return_exceptions=True)
+        await self.desktop.clear_words()
         await self.desktop.close()
         SOCKET.unlink(missing_ok=True)
 
@@ -1279,6 +1353,7 @@ Usage: voicehitch <command>
   status                     Show the provider and its state
   provider [claude|gemini]   Show or choose the AI tool
   translate [on|off]         Turn other scripts into English
+  live [on|off]              Show the words in the text box while you speak
   trust                      Let the AI tool use VoiceHitch's own empty folder
   restart                    Start the hidden session again
   daemon                     Run in the foreground (the systemd service does this)
@@ -1290,6 +1365,7 @@ COMMANDS = {
     "provider": tuple(provider.value for provider in Provider),
     "selftest": tuple(provider.value for provider in Provider),
     "translate": ("on", "off"),
+    "live": ("on", "off"),
 }
 
 

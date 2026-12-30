@@ -299,7 +299,8 @@ Self-test, which types text in place of speech and keeps the microphone off:
 ./build/VoiceHitch.app/Contents/MacOS/VoiceHitch --selftest --gemini
 ```
 
-The Linux version has its own checks: `python3 linux/test_voicehitch.py`.
+The Linux version has its own checks: `python3 linux/test_voicehitch.py` and
+`dbus-run-session python3 linux/test_livetext.py`.
 
 `--logic-check` runs the checks that need neither an AI tool nor a
 microphone. `--fix-check` types a sample text into the text box you click

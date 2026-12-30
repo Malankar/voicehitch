@@ -1,0 +1,8 @@
+{
+  "handsFree": "Hands-free",
+  "rephrase": "Rephrase",
+  "tip.ready": "Dictation is ready. Click for hands-free mode",
+  "tip.recording": "Recording. Click to stop, right-click to rephrase",
+  "tip.busy": "Dictation is working…",
+  "tip.off": "Dictation is not ready. Click to try again"
+}
