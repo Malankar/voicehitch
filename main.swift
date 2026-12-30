@@ -182,7 +182,7 @@ enum Settings {
         set { UserDefaults.standard.set(newValue?.rawValue, forKey: "handsFreeKey") }
     }
 
-    /// Listen for "Hey Jarvis" to start hands-free mode. Keeps the microphone on.
+    /// Listen for "Start dictation" to start hands-free mode. Keeps the microphone on.
     static var wakePhrase: Bool {
         get { UserDefaults.standard.bool(forKey: "wakePhrase") }
         set { UserDefaults.standard.set(newValue, forKey: "wakePhrase") }
@@ -2049,30 +2049,71 @@ enum AudioInputs {
 
 // MARK: - Wake phrase
 
-/// "Hey Jarvis", which starts hands-free mode.
+/// "Start dictation", which starts hands-free mode.
 enum WakePhrase {
-    /// The recogniser sometimes writes "hi" or "hay" for "hey".
-    static func isIn(_ text: String) -> Bool {
-        let words = text.lowercased().split { !$0.isLetter && $0 != "'" }
-        return zip(words, words.dropFirst()).contains { ["hey", "hi", "hay"].contains($0) && $1.hasPrefix("jarvis") }
+    enum Heard { case start, stop }
+
+    /// The phrase, when these are all the words. The recogniser sometimes writes
+    /// "stop" for "start". It writes "dictating" for some voices.
+    static func match(_ words: [String]) -> Heard? {
+        guard words.count == 2, words[1].hasPrefix("dictati") else { return nil }
+        return words[0] == "start" ? .start : words[0] == "stop" ? .stop : nil
     }
 }
 
-/// "That's it, Jarvis" ends a dictation at once.
-enum EndPhrase {
-    static func isAtEnd(_ text: String) -> Bool {
-        let words = LastWords.split(text)
-        guard let name = words.last, name.hasPrefix("jarvis") else { return false }
-        let before = Array(words.dropLast())
-        return before.suffix(2) == ["thats", "it"] || before.suffix(3) == ["that", "is", "it"]
+/// Notices the wake phrase only when it is said alone, with a short silence
+/// before and after it. "Can you start dictation for me" is normal talk.
+struct WakePhraseWatch {
+    /// This long without a new word is a silence.
+    static let silence: TimeInterval = 0.7
+    /// The second word of the phrase can come this long after the first.
+    static let insidePhrase: TimeInterval = 1.5
+
+    private var words: [String] = []
+    private var changedAt = Date.distantPast
+    /// How many of the words were there before the last silence.
+    private var before = 0
+    private var phrase: WakePhrase.Heard?
+
+    /// The recogniser sends all words since its last restart, or since a silence.
+    mutating func textHeard(_ text: String, at time: Date) {
+        let new = LastWords.split(text)
+        guard new != words else { return }
+        let begun = [["start"], ["stop"]].contains(Array(words.dropFirst(before)))
+        if time.timeIntervalSince(changedAt) >= (begun ? Self.insidePhrase : Self.silence) {
+            before = new.count > words.count && new.first == words.first ? words.count : 0
+        } else if new.count < before {
+            before = 0
+        }
+        words = new
+        changedAt = time
+        phrase = WakePhrase.match(Array(new.dropFirst(before)))
     }
 
-    /// The text without the phrase. The provider may write the name in another
-    /// way or miss it, so any one word after "that's it" goes too. Only for a
-    /// dictation that the phrase ended.
+    /// The recogniser starts again with no words.
+    mutating func textCleared() {
+        words = []
+        before = 0
+        phrase = nil
+    }
+
+    /// The phrase, once the silence after it is over.
+    func heard(at time: Date) -> WakePhrase.Heard? {
+        time.timeIntervalSince(changedAt) >= Self.silence ? phrase : nil
+    }
+}
+
+/// "Stop dictation" ends a dictation after a short silence.
+enum EndPhrase {
+    static func isAtEnd(_ text: String) -> Bool {
+        WakePhrase.match(LastWords.split(text).suffix(2)) == .stop
+    }
+
+    /// The text without the phrase. The provider may write "start" for "stop" or
+    /// add a "the". Only for a dictation that the phrase ended.
     static func removed(from text: String) -> String {
         text.replacingOccurrences(
-            of: "[\\s,;:–—-]*\\bthat(['’]?s| is) it\\b[\\s,.!–—-]*([\\w'’]+)?[\\s.!?]*$",
+            of: "[\\s,;:–—-]*\\b(stop|start)[\\s,.–—-]+(the\\s+)?dictati\\w*[\\s.!?]*$",
             with: "", options: [.regularExpression, .caseInsensitive])
     }
 }
@@ -2098,7 +2139,7 @@ enum LastWords {
 
 /// Decides when a dictation that was started by voice is over.
 struct PauseWatch {
-    enum Verdict { case keepGoing, stop, heardNothing }
+    enum Verdict { case keepGoing, stop, endPhrase, heardNothing }
 
     /// A dictation ends this long after its last word.
     static let pause: TimeInterval = 5
@@ -2111,11 +2152,15 @@ struct PauseWatch {
 
     /// The microphone also hears the sound that says "speak now".
     static let startSound: TimeInterval = 0.7
+    /// The end phrase counts after this long without another word, because
+    /// "stop dictation at noon" goes on.
+    static let phraseSilence: TimeInterval = 0.7
 
     private let listeningSince: Date
     private var lastWord: Date?
     private var recogniserHeard = false
     private var isThinking = false
+    private var endPhraseAt: Date?
     private(set) var lost = false
 
     init(listeningSince: Date) { self.listeningSince = listeningSince }
@@ -2128,7 +2173,10 @@ struct PauseWatch {
     }
 
     /// The words the recogniser has written so far.
-    mutating func textHeard(_ text: String) { isThinking = LastWords.areUnfinished(text) }
+    mutating func textHeard(_ text: String, at time: Date) {
+        isThinking = LastWords.areUnfinished(text)
+        endPhraseAt = EndPhrase.isAtEnd(text) ? time : nil
+    }
 
     /// The provider sent words. They can come seconds late, so they count only
     /// while the recogniser has noticed nothing.
@@ -2154,6 +2202,7 @@ struct PauseWatch {
 
     func verdict(at time: Date) -> Verdict {
         if lost { return .keepGoing }
+        if let endPhraseAt, time.timeIntervalSince(endPhraseAt) >= Self.phraseSilence { return .endPhrase }
         if let left = timeLeft(at: time) { return left <= 0 ? .stop : .keepGoing }
         return time.timeIntervalSince(listeningSince) >= Self.firstWord ? .heardNothing : .keepGoing
     }
@@ -2208,13 +2257,13 @@ struct Retries {
     }
 }
 
-/// Listens for "Hey Jarvis" with Apple's speech recogniser, on this Mac only.
+/// Listens for "Start dictation" with Apple's speech recogniser, on this Mac only.
 /// The words it hears are never logged or saved. Everything runs on the main
 /// queue; the recogniser itself is a separate process of macOS.
 final class WakeListener {
     enum Problem: Equatable { case notAllowed, failed }
 
-    var onPhrase: () -> Void = {}
+    var onPhrase: (WakePhrase.Heard) -> Void = { _ in }
     /// Someone speaks: the words heard so far changed, or it got clearly louder
     /// than the room. Also called for the wake phrase itself.
     var onSpeech: () -> Void = {}
@@ -2250,7 +2299,7 @@ final class WakeListener {
     private var room = RoomLevel()
     private var retries = Retries()
     private var gotSound = false
-    private var phraseAt = Date.distantPast
+    private var phraseWatch = WakePhraseWatch()
 
     static func requestPermission(_ done: @escaping (Bool) -> Void) {
         SFSpeechRecognizer.requestAuthorization { status in
@@ -2367,11 +2416,12 @@ final class WakeListener {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["Hey Jarvis", "That's it, Jarvis"]
+        request.contextualStrings = ["Start dictation", "Stop dictation"]
         if replay { recent.forEach(request.append) } else { recent = [] }
         self.request = request
         requestStarted = Date()
         words = ""
+        phraseWatch.textCleared()
         isHearing = gotSound
         task = Self.recognizer?.recognitionTask(with: request) { [weak self] result, error in
             DispatchQueue.main.async {
@@ -2391,11 +2441,21 @@ final class WakeListener {
         words = text
         onSpeech()
         onWords(text)
-        guard WakePhrase.isIn(text), Date().timeIntervalSince(phraseAt) > 1 else { return }
-        phraseAt = Date()
+        phraseWatch.textHeard(text, at: Date())
+        DispatchQueue.main.asyncAfter(deadline: .now() + WakePhraseWatch.silence + 0.02) { self.checkPhrase() }
+    }
+
+    /// The recogniser can send old words again later, and "stop dictation" among
+    /// them would start a new dictation.
+    func forgetWords() {
+        if isRunning, isHearing { renew(replay: false) }
+    }
+
+    private func checkPhrase() {
+        guard isRunning, let phrase = phraseWatch.heard(at: Date()) else { return }
         log("wake phrase heard")
         renew(replay: false)
-        onPhrase()
+        onPhrase(phrase)
     }
 
     private func recogniserFailed(_ error: NSError, generation mine: Int) {
@@ -2428,11 +2488,12 @@ final class WakeListener {
 /// gives the Speech Recognition permission to the app that was opened.
 func runWakeCheck(_ path: String) -> Never {
     let listener = WakeListener()
-    var phrases = 0
+    var phrases: [WakePhrase.Heard] = []
     var speech: [Date] = []
-    listener.onPhrase = { phrases += 1 }
+    listener.onPhrase = { phrases.append($0) }
     var latest = ""
     var ends = 0
+    var watch = PauseWatch(listeningSince: Date())
     /// For each pause of 2 seconds or more: did the words before it sound unfinished?
     var pauses: [String] = []
     listener.onSpeech = {
@@ -2442,16 +2503,24 @@ func runWakeCheck(_ path: String) -> Never {
         speech.append(Date())
     }
     listener.onWords = { text in
-        if EndPhrase.isAtEnd(text), !EndPhrase.isAtEnd(latest) { ends += 1 }
+        watch.textHeard(text, at: Date())
         latest = text
     }
+    let endTimer = Timer(timeInterval: 0.1, repeats: true) { _ in
+        guard watch.verdict(at: Date()) == .endPhrase else { return }
+        watch.textHeard("", at: Date())
+        ends += 1
+        // A moment later, so that the same words can count as a start phrase too.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { listener.forgetWords() }
+    }
+    RunLoop.main.add(endTimer, forMode: .common)
     WakeListener.requestPermission { allowed in
         guard allowed else { log("wake check: not allowed"); exit(1) }
         do {
             try listener.start(file: URL(fileURLWithPath: path)) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     let gap = zip(speech, speech.dropFirst()).map { $1.timeIntervalSince($0) }.max() ?? 0
-                    log("wake check: phrases \(phrases), speech \(speech.count), longest gap \(String(format: "%.1f", gap)) s, "
+                    log("wake check: phrases \(phrases.count) (\(phrases.filter { $0 == .stop }.count) as stop), speech \(speech.count), longest gap \(String(format: "%.1f", gap)) s, "
                         + "end phrases \(ends), pauses \(pauses)")
                     exit(0)
                 }
@@ -3273,14 +3342,28 @@ func runLogicChecks() -> Bool {
     check("a huge cursor move stops at the last row",
           screen("\u{1B}[9223372036854775807Bx").lines.last == "x")
 
-    for text in ["Hey Jarvis", "hey, jarvis!", "Hi Jarvis", "so hay Jarvis fix it"] {
-        check("wakes on \"\(text)\"", WakePhrase.isIn(text))
-    }
-    for text in ["I asked Jarvis about it", "Hey Travis", "Hey, service is down", "jarvis", "they jarvis", ""] {
-        check("does not wake on \"\(text)\"", !WakePhrase.isIn(text))
-    }
     let t0 = Date(timeIntervalSince1970: 0)
     func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
+    /// What the wake phrase watch notices 0.6 s and 0.8 s after the last of these texts.
+    func woken(_ texts: [(Double, String)]) -> [WakePhrase.Heard?] {
+        var watch = WakePhraseWatch()
+        for (time, text) in texts { watch.textHeard(text, at: at(time)) }
+        return [0.6, 0.8].map { watch.heard(at: at(texts.last!.0 + $0)) }
+    }
+    check("wakes on the phrase after a silence", woken([(0, "Start"), (0.3, "Start dictation")]) == [nil, .start])
+    check("wakes on \"stop dictation\" too", woken([(0, "Stop dictation.")]) == [nil, .stop])
+    check("wakes on the phrase after a sentence and a silence",
+          woken([(0, "It is late"), (2, "It is late start"), (2.3, "It is late start dictation")]) == [nil, .start])
+    check("wakes when the recogniser drops the words before a silence",
+          woken([(0, "It is late"), (2, "Start"), (2.3, "Start dictation")]) == [nil, .start])
+    check("wakes on the second try", woken([(0, "Start"), (2, "Start start"), (2.3, "Start start dictation")]) == [nil, .start])
+    check("wakes on a slow phrase", woken([(0, "It is late"), (2, "It is late start"), (3.2, "It is late start dictation")]) == [nil, .start])
+    check("does not wake in a sentence", woken([(0, "Can you"), (0.3, "Can you start"), (0.6, "Can you start dictation")]) == [nil, nil])
+    check("does not wake when the sentence goes on",
+          woken([(0, "Start dictation"), (0.4, "Start dictation when I am back")]) == [nil, nil])
+    for text in ["dictation", "start", "start the meeting", "the dictation started", "started dictation", ""] {
+        check("does not wake on \"\(text)\"", woken([(0, text)]) == [nil, nil])
+    }
     var watch = PauseWatch(listeningSince: t0)
     check("9.9 s without a first word goes on", watch.verdict(at: at(9.9)) == .keepGoing)
     check("10.1 s without a first word is nothing", watch.verdict(at: at(10.1)) == .heardNothing)
@@ -3312,28 +3395,35 @@ func runLogicChecks() -> Bool {
     }
     watch = PauseWatch(listeningSince: t0)
     watch.wordHeard(at: at(3))
-    watch.textHeard("it fails because")
+    watch.textHeard("it fails because", at: at(3))
     check("a pause of 14.9 s after \"because\" goes on", watch.verdict(at: at(17.9)) == .keepGoing)
     check("a pause of 15.1 s after \"because\" stops", watch.verdict(at: at(18.1)) == .stop)
     check("the countdown covers the last 3 s", [14.9, 15.1, 16.1, 17.1, 18.1].map { watch.secondsLeft(at: at($0)) } == [nil, 3, 2, 1, nil])
     watch.wordHeard(at: at(17))
-    watch.textHeard("it fails because the page is empty")
+    watch.textHeard("it fails because the page is empty", at: at(17))
     check("a new word ends the countdown", watch.secondsLeft(at: at(17.5)) == nil)
     check("a complete sentence gets the short pause again", watch.verdict(at: at(21.9)) == .keepGoing && watch.verdict(at: at(22.1)) == .stop)
-    for text in ["fix the bug that's it Jarvis", "That’s it, Jarvis.", "that is it jarvis"] {
+    for text in ["fix the bug stop dictation", "Fix the bug. Stop dictation.", "stop dictation"] {
         check("\"\(text)\" ends the dictation", EndPhrase.isAtEnd(text))
     }
-    for text in ["that's it", "I asked Jarvis", "that's it Jarvis but wait", "is it Jarvis", ""] {
+    for text in ["stop", "stop the dictation app", "stop dictation at noon", "start dictation", "the dictation", ""] {
         check("\"\(text)\" does not end the dictation", !EndPhrase.isAtEnd(text))
     }
-    for (text, rest) in [("Fix the bug. That's it, Jarvis.", "Fix the bug."), ("fix the bug, that’s it Travis", "fix the bug"),
-                         ("Fix the bug. That is it.", "Fix the bug."), ("That's it, Jarvis.", ""),
-                         ("That's it for today. Fix the bug.", "That's it for today. Fix the bug.")] {
+    watch = PauseWatch(listeningSince: t0)
+    watch.wordHeard(at: at(3))
+    watch.textHeard("fix it stop dictation", at: at(3))
+    check("the end phrase stops after a short silence", watch.verdict(at: at(3.6)) == .keepGoing && watch.verdict(at: at(3.8)) == .endPhrase)
+    watch.textHeard("fix it stop dictation at noon", at: at(3.5))
+    check("more words after the end phrase go on", watch.verdict(at: at(4.5)) == .keepGoing)
+    for (text, rest) in [("Fix the bug. Stop dictation.", "Fix the bug."), ("fix the bug, stop dictation", "fix the bug"),
+                         ("Fix the bug. Stop the dictation.", "Fix the bug."), ("Fix the bug. Start dictation", "Fix the bug."),
+                         ("Fix the bug. Stop. Dictation.", "Fix the bug."), ("Stop dictation.", ""),
+                         ("Stop dictation at noon. Fix the bug.", "Stop dictation at noon. Fix the bug.")] {
         check("the end phrase is taken out of \"\(text)\"", EndPhrase.removed(from: text) == rest)
     }
-    end = ended("Fix the bug. That's it, Jarvis.", "Fix the bug.")
+    end = ended("Fix the bug. Stop dictation.", "Fix the bug.")
     check("a typed end phrase is deleted", end.desk.box == "Fix the bug.")
-    end = ended("That's it, Jarvis.", "")
+    end = ended("Stop dictation.", "")
     check("a typed end phrase alone is deleted", end.desk.box.isEmpty)
     /// Whether each of these loudness levels, 0.1 s apart, counts as speech.
     func loud(_ levels: [Double]) -> [Bool] {
@@ -5029,15 +5119,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingStart: DispatchWorkItem?
     private var wakeItem: NSMenuItem!
     private let wakeListener = WakeListener()
-    /// The current dictation was started with "Hey Jarvis", so a pause ends it.
+    /// The current dictation was started with "Start dictation", so a pause ends it.
     private var startedByVoice = false
+    /// When the last hands-free dictation ended.
+    private var handsFreeEndedAt = Date.distantPast
     /// Set once the provider listens, in a dictation that was started by voice.
     private var pauseWatch: PauseWatch?
     private var pauseTimer: Timer?
     private var heardNothing = false
     /// The seconds the pill counts down before a pause ends the dictation.
     private var pauseCountdown: Int?
-    /// "That's it, Jarvis" ended the dictation, so it is taken out of the text.
+    /// "Stop dictation" ended the dictation, so it is taken out of the text.
     private var endedByPhrase = false
     private var screenLocked = false
     private var asleep = false
@@ -5425,18 +5517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: "Hey Jarvis"
+    // MARK: "Start dictation"
 
     private func setUpWakePhrase() {
-        wakeListener.onPhrase = { [weak self] in self?.wakePhraseHeard() }
+        wakeListener.onPhrase = { [weak self] in self?.wakePhraseHeard($0) }
         wakeListener.onSpeech = { [weak self] in self?.pauseWatch?.wordHeard(at: Date()) }
         wakeListener.onWords = { [weak self] text in
-            guard let self, self.pauseWatch != nil else { return }
-            self.pauseWatch?.textHeard(text)
-            guard EndPhrase.isAtEnd(text) else { return }
-            log("end phrase heard; stopping")
-            self.endedByPhrase = true
-            self.stopHandsFree()
+            self?.pauseWatch?.textHeard(text, at: Date())
         }
         wakeListener.onProblem = { [weak self] problem in
             guard let self else { return }
@@ -5445,7 +5532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.refreshWakeItem()
             let message = problem == .notAllowed
                 ? "Allow VoiceHitch under Speech Recognition in Privacy & Security"
-                : "\"Hey Jarvis\" stopped working. Turn it on again in the menu"
+                : "\"Start dictation\" stopped working. Turn it on again in the menu"
             self.resultLine.title = message
             // The pill of a recording must stay; it now names only the key.
             if self.session.state == .recording { return self.showRecordingPill() }
@@ -5478,7 +5565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshWakeItem() {
         let supported = WakeListener.isSupported
-        wakeItem.title = "Start with \"Hey Jarvis\"" + (supported ? "" : " (not available on this Mac)")
+        wakeItem.title = "Start by saying \"Start dictation\"" + (supported ? "" : " (not available on this Mac)")
         wakeItem.isEnabled = supported || Settings.wakePhrase
         wakeItem.state = Settings.wakePhrase ? .on : .off
     }
@@ -5509,7 +5596,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func wakePhraseHeard() {
+    private func wakePhraseHeard(_ phrase: WakePhrase.Heard) {
+        // "Stop dictation" said just as a pause ended the dictation must not start a new one.
+        if phrase == .stop, Date().timeIntervalSince(handsFreeEndedAt) < 5 { return }
         guard Settings.wakePhrase, mode == .idle, heldKey == nil, pendingStart == nil,
               session.state != .recording, session.state != .transcribing else { return }
         startHandsFree(label: hotKeyLabel, byVoice: true)
@@ -5532,6 +5621,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .stop:
             log("pause noticed; stopping")
             stopHandsFree()
+        case .endPhrase:
+            log("end phrase heard; stopping")
+            endedByPhrase = true
+            stopHandsFree()
+            wakeListener.forgetWords()
         case .heardNothing:
             log("no speech after the wake phrase")
             handsFreeTimer?.invalidate()
@@ -5555,6 +5649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pauseTimer = nil
         pauseWatch = nil
         startedByVoice = false
+        handsFreeEndedAt = Date()
         updateWakeListener()
     }
 

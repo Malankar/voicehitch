@@ -23,8 +23,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>VoiceHitch records your voice while you dictate, and listens for "Hey Jarvis" if you turn that option on. Dictation uses the voice dictation of the provider you choose: Claude Code, Google's Antigravity CLI or OpenAI's Codex CLI.</string>
+	<string>VoiceHitch records your voice while you dictate, and listens for "Start dictation" if you turn that option on. Dictation uses the voice dictation of the provider you choose: Claude Code, Google's Antigravity CLI or OpenAI's Codex CLI.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>VoiceHitch listens for "Hey Jarvis" when you turn that option on. The sound is recognised on this Mac and is not sent anywhere.</string>
+	<string>VoiceHitch listens for "Start dictation" when you turn that option on. The sound is recognised on this Mac and is not sent anywhere.</string>
 </dict>
 </plist>

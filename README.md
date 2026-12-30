@@ -98,7 +98,7 @@ VoiceHitch checks this at launch and tells you what is missing.
    ```
 
 3. Open VoiceHitch, then allow the microphone and Accessibility. macOS asks for
-   Speech Recognition only if you turn on `Start with "Hey Jarvis"`.
+   Speech Recognition only if you turn on `Start by saying "Start dictation"`.
 
 See [docs/INSTALL.md](docs/INSTALL.md) for the no-Terminal way, upgrading and
 uninstalling.
@@ -145,12 +145,12 @@ like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
 You can also start hands-free mode with your voice. Turn on
-`Start with "Hey Jarvis"` in the menu and allow Speech Recognition. Then:
+`Start by saying "Start dictation"` in the menu and allow Speech Recognition. Then:
 
-1. Say "Hey Jarvis" and wait for the red pill. You also hear a short sound.
+1. Say "Start dictation" on its own and wait for the red pill. You also hear a short sound.
 2. Speak, for example "the login page shows an error when I press Enter".
-3. Say "That's it, Jarvis" or tap Fn to stop at once. The text is then completed,
-   without the words "That's it, Jarvis".
+3. Say "Stop dictation" or tap Fn to stop. The text is then completed, without
+   the words "Stop dictation".
 
 You can also just stop speaking. The recording then stops 5 seconds after your
 last word. If your last word asks for more, such as "because", "and" or "um", it
@@ -158,19 +158,25 @@ waits 15 seconds, so you can think. The pill counts down the last 3 seconds;
 speak to go on. If you say nothing for 10 seconds after the sound, the recording
 is thrown away.
 
-Some things to know about "Hey Jarvis":
+Some things to know about "Start dictation":
 
 - It is off by default. While it is on, the microphone stays on and macOS shows
   its orange dot. It goes off while the screen is locked or the Mac sleeps.
 - While VoiceHitch waits for the phrase, Apple's speech recogniser works on your
   Mac only. That sound is not sent anywhere, and the words are not saved.
+- Make a short pause before and after "Start dictation". In a sentence, such as
+  "Can you start dictation for me?", it does nothing.
+- "Stop dictation" works at the end of a sentence too. It does nothing when more
+  words follow, as in "Stop dictation at noon".
+- While nothing is recorded, "Stop dictation" starts a recording too, because the
+  speech recogniser sometimes mixes up "start" and "stop".
 - Words spoken before the red pill are not typed.
 - People talking or music near you count as speech, so the recording may not
   stop by itself. Tap Fn then.
-- The longer wait and "That's it, Jarvis" work in English only. In other
+- The longer wait and "Stop dictation" work in English only. In other
   languages every pause is 5 seconds.
-- Hands-free mode started with a key does not stop on a pause or on "That's it,
-  Jarvis".
+- Hands-free mode started with a key does not stop on a pause or on "Stop
+  dictation".
 
 When a text box has focus, the text is pasted and nothing else appears. If the
 app does not tell macOS what has focus (some terminals and other apps), the
@@ -191,7 +197,7 @@ closes after 5 seconds, or 2 seconds after you move the mouse off it. If a
 paste ever lands nowhere, "Copy last transcript" in the menu still has the text.
 
 The menu-bar icon shows the state, the last result, "Provider", "Dictation key",
-"Hands-free key", `Start with "Hey Jarvis"`, "Microphone", "Translate to English", "Copy last transcript",
+"Hands-free key", `Start by saying "Start dictation"`, "Microphone", "Translate to English", "Copy last transcript",
 "Start at login", the app version, "Check for Updates…" and "Send Feedback…".
 If the hidden session fails to start, a "Try Again" item appears under
 the status line.
