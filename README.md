@@ -97,7 +97,8 @@ VoiceHitch checks this at launch and tells you what is missing.
    xattr -d com.apple.quarantine /Applications/VoiceHitch.app
    ```
 
-3. Open VoiceHitch, then allow the microphone and Accessibility.
+3. Open VoiceHitch, then allow the microphone and Accessibility. macOS asks for
+   Speech Recognition only if you turn on `Start with "Hey Jarvis"`.
 
 See [docs/INSTALL.md](docs/INSTALL.md) for the no-Terminal way, upgrading and
 uninstalling.
@@ -142,6 +143,26 @@ For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
+You can also start hands-free mode with your voice. Turn on
+`Start with "Hey Jarvis"` in the menu and allow Speech Recognition. Then:
+
+1. Say "Hey Jarvis" and wait for the red pill. You also hear a short sound.
+2. Speak, for example "the login page shows an error when I press Enter".
+3. Stop speaking. About 2 seconds later the recording stops and the text is
+   completed. A tap on Fn stops it sooner. If you say nothing for 5 seconds, the
+   recording is thrown away.
+
+Some things to know about "Hey Jarvis":
+
+- It is off by default. While it is on, the microphone stays on and macOS shows
+  its orange dot. It goes off while the screen is locked or the Mac sleeps.
+- While VoiceHitch waits for the phrase, Apple's speech recogniser works on your
+  Mac only. That sound is not sent anywhere, and the words are not saved.
+- Words spoken before the red pill are not typed.
+- People talking or music near you count as speech, so the recording may not
+  stop by itself. Tap Fn then.
+- Hands-free mode started with a key does not stop on a pause.
+
 When a text box has focus, the text is pasted and nothing else appears. If the
 app does not tell macOS what has focus (some terminals and other apps), the
 text is pasted too.
@@ -161,7 +182,7 @@ closes after 5 seconds, or 2 seconds after you move the mouse off it. If a
 paste ever lands nowhere, "Copy last transcript" in the menu still has the text.
 
 The menu-bar icon shows the state, the last result, "Provider", "Dictation key",
-"Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
+"Hands-free key", `Start with "Hey Jarvis"`, "Microphone", "Translate to English", "Copy last transcript",
 "Start at login", the app version, "Check for Updates…" and "Send Feedback…".
 If the hidden session fails to start, a "Try Again" item appears under
 the status line.

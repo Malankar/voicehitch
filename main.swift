@@ -2208,6 +2208,11 @@ final class WakeListener {
         log("no longer listening for the wake phrase")
     }
 
+    /// The engine keeps the old microphone when another one becomes the default.
+    func microphoneChanged() {
+        if isRunning, engine != nil { startEngine() }
+    }
+
     private func startEngine() {
         stopEngine()
         room = RoomLevel()
@@ -5411,6 +5416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyInputChange() {
+        wakeListener.microphoneChanged()
         guard AudioInputs.defaultID() != sessionInput else { return }
         switch session.state {
         case .ready, .failed:
