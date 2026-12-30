@@ -2062,10 +2062,11 @@ enum WakePhrase {
 struct PauseWatch {
     enum Verdict { case keepGoing, stop, heardNothing }
 
-    /// A dictation ends this long after its last word.
-    static let pause: TimeInterval = 2
+    /// A dictation ends this long after its last word. Long, because people
+    /// stop to think; the key ends it at once.
+    static let pause: TimeInterval = 30
     /// It is thrown away when no word comes within this time.
-    static let firstWord: TimeInterval = 5
+    static let firstWord: TimeInterval = 10
 
     /// The microphone also hears the sound that says "speak now".
     static let startSound: TimeInterval = 0.7
@@ -3160,11 +3161,11 @@ func runLogicChecks() -> Bool {
     let t0 = Date(timeIntervalSince1970: 0)
     func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
     var watch = PauseWatch(listeningSince: t0)
-    check("4.9 s without a first word goes on", watch.verdict(at: at(4.9)) == .keepGoing)
-    check("5.1 s without a first word is nothing", watch.verdict(at: at(5.1)) == .heardNothing)
+    check("9.9 s without a first word goes on", watch.verdict(at: at(9.9)) == .keepGoing)
+    check("10.1 s without a first word is nothing", watch.verdict(at: at(10.1)) == .heardNothing)
     watch.wordHeard(at: at(3))
-    check("a pause of 1.9 s goes on", watch.verdict(at: at(4.9)) == .keepGoing)
-    check("a pause of 2.1 s stops", watch.verdict(at: at(5.1)) == .stop)
+    check("a pause of 29.9 s to think goes on", watch.verdict(at: at(32.9)) == .keepGoing)
+    check("a pause of 30.1 s stops", watch.verdict(at: at(33.1)) == .stop)
     watch.recogniserLost()
     check("a lost recogniser is not a pause", watch.verdict(at: at(60)) == .keepGoing)
 
@@ -3175,13 +3176,13 @@ func runLogicChecks() -> Bool {
     check("errors far apart never add up", (0..<20).allSatisfy { retries.failed(at: at(Double($0) * 90)) == 1 })
     watch = PauseWatch(listeningSince: t0)
     watch.providerHeard(at: at(3))
-    check("words that only the provider hears count", watch.verdict(at: at(4.9)) == .keepGoing && watch.verdict(at: at(5.1)) == .stop)
+    check("words that only the provider hears count", watch.verdict(at: at(32.9)) == .keepGoing && watch.verdict(at: at(33.1)) == .stop)
     watch.wordHeard(at: at(4))
     watch.providerHeard(at: at(5.5))
-    check("late words of the provider do not delay the stop", watch.verdict(at: at(6.1)) == .stop)
+    check("late words of the provider do not delay the stop", watch.verdict(at: at(34.1)) == .stop)
     watch = PauseWatch(listeningSince: t0)
     watch.wordHeard(at: at(0.6))
-    check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(5.1)) == .heardNothing)
+    check("the start sound is not a word", watch.verdict(at: at(4)) == .keepGoing && watch.verdict(at: at(10.1)) == .heardNothing)
     /// Whether each of these loudness levels, 0.1 s apart, counts as speech.
     func loud(_ levels: [Double]) -> [Bool] {
         var room = RoomLevel()
@@ -5015,7 +5016,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recordingText: String {
         guard session.isListening else { return "Connecting… speak when this turns red" }
         return (mode == .handsFree
-            ? "Hands-free: \(startedByVoice && pauseWatch?.lost != true ? "pause or " : "")tap \(handsFreeLabel) to stop"
+            ? "Hands-free: tap \(handsFreeLabel) to stop"
+                + (startedByVoice && pauseWatch?.lost != true ? ", or pause for \(Int(PauseWatch.pause)) s" : "")
             : "Recording… release \(hotKeyLabel) to stop")
             + (rephraseNext ? " · Rephrase" : "")
     }

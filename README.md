@@ -148,9 +148,9 @@ You can also start hands-free mode with your voice. Turn on
 
 1. Say "Hey Jarvis" and wait for the red pill. You also hear a short sound.
 2. Speak, for example "the login page shows an error when I press Enter".
-3. Stop speaking. About 2 seconds later the recording stops and the text is
-   completed. A tap on Fn stops it sooner. If you say nothing for 5 seconds, the
-   recording is thrown away.
+3. Tap Fn to stop. The text is then completed. Without a tap, the recording stops
+   30 seconds after your last word, so you can pause to think. If you say nothing
+   for 10 seconds after the sound, the recording is thrown away.
 
 Some things to know about "Hey Jarvis":
 
