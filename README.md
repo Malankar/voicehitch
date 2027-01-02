@@ -17,6 +17,9 @@ an AI tool you already have. You choose the provider in the menu:
 It is a hobby project. It is not made by, or affiliated with, Anthropic,
 Google or OpenAI. Up to version 0.9.2 it was called ClaudeDictate.
 
+**On Omarchy (Linux)?** See [docs/LINUX.md](docs/LINUX.md). The rest of this page
+is about the Mac app.
+
 ## How it works
 
 At launch VoiceHitch starts the provider's normal command-line program in a
@@ -331,6 +334,9 @@ Self-test, which types text in place of speech and keeps the microphone off:
 ./build/VoiceHitch.app/Contents/MacOS/VoiceHitch --selftest            # Claude
 ./build/VoiceHitch.app/Contents/MacOS/VoiceHitch --selftest --gemini
 ```
+
+The Linux version has its own checks: `python3 linux/test_voicehitch.py` and
+`dbus-run-session python3 linux/test_livetext.py`.
 
 `--logic-check` runs the checks that need neither an AI tool nor a
 microphone. `--fix-check` types a sample text into the text box you click

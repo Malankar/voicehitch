@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "malankar.voicehitch",
+  "name": "VoiceHitch",
+  "version": "1.0.0",
+  "author": "Malankar",
+  "description": "Shows VoiceHitch dictation and starts hands-free mode",
+  "kinds": ["bar-widget", "panel"],
+  "keepLoaded": true,
+  "entryPoints": { "barWidget": "BarWidget.qml", "panel": "pill/Pill.qml" },
+  "barWidget": {
+    "displayName": "VoiceHitch",
+    "description": "Dictation state; click for hands-free mode",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
