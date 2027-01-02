@@ -89,7 +89,13 @@ fi
 
 # The icon in Omarchy's bar.
 if command -v omarchy >/dev/null; then
-  mkdir -p "$config/omarchy/plugins/$plugin/i18n"
+  # A running shell keeps the code of an icon that it has already loaded.
+  widget="$config/omarchy/plugins/$plugin/BarWidget.qml"
+  [[ -e $widget ]] && ! cmp -s "$here/bar/BarWidget.qml" "$widget" && restart_shell=1
+  mkdir -p "$config/omarchy/plugins/$plugin/i18n" "$config/omarchy/plugins/$plugin/pill"
+  # The pill has its own folder: a running shell does not see a new file in a
+  # folder that it has already read. It comes first, as the manifest names it.
+  install -m644 "$here"/bar/pill/* "$config/omarchy/plugins/$plugin/pill/"
   install -m644 "$here"/bar/*.* "$config/omarchy/plugins/$plugin/"
   install -m644 "$here"/bar/i18n/* "$config/omarchy/plugins/$plugin/i18n/"
   # Omarchy's shell needs a moment to notice a new plugin.
@@ -113,6 +119,10 @@ else
 fi
 
 echo "VoiceHitch is running."
+if [[ ${restart_shell:-} ]]; then
+  echo "To load the new bar icon and its menu:"
+  echo "  omarchy restart shell"
+fi
 echo "The first time, allow the AI tool to use VoiceHitch's own empty folder:"
 echo "  voicehitch trust"
 if [[ ${1:-} == "--voice" ]]; then

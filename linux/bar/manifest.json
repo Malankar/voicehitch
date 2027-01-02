@@ -7,7 +7,7 @@
   "description": "Shows VoiceHitch dictation and starts hands-free mode",
   "kinds": ["bar-widget", "panel"],
   "keepLoaded": true,
-  "entryPoints": { "barWidget": "BarWidget.qml", "panel": "Pill.qml" },
+  "entryPoints": { "barWidget": "BarWidget.qml", "panel": "pill/Pill.qml" },
   "barWidget": {
     "displayName": "VoiceHitch",
     "description": "Dictation state; click for hands-free mode",

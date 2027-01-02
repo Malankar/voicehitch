@@ -1670,13 +1670,19 @@ class Daemon:
                 self.begin(hands_free=True, by_voice=True)
 
     def update_bar(self):
-        """Tells the icon in Omarchy's bar."""
+        """Tells the icon in Omarchy's bar and its menu."""
         recording = self.session.state is State.RECORDING
         BAR.parent.mkdir(parents=True, exist_ok=True)
         temporary = BAR.with_suffix(".tmp")
         temporary.write_text(json.dumps({"state": self.session.state.value,
                                          "handsFree": recording and self.hands_free,
                                          "voice": self.listener.hears,
+                                         "problem": self.session.problem or "",
+                                         "provider": self.settings.provider.value,
+                                         "translate": self.settings.translate,
+                                         "live": self.settings.live,
+                                         "voiceOn": self.settings.voice,
+                                         "hasLast": bool(self.last),
                                          "rephrase": recording and self.rephrase_next}))
         temporary.replace(BAR)
 
@@ -1704,6 +1710,12 @@ class Daemon:
 
     def command(self, name, *values):
         """Carries out one command and returns the line to print."""
+        answer = self.carry_out(name, *values)
+        if values:  # A setting: the menu shows it with a check mark.
+            self.update_bar()
+        return answer
+
+    def carry_out(self, name, *values):
         session = self.session
         if name in ("start", "toggle"):
             if session.state is State.RECORDING:
@@ -1767,6 +1779,7 @@ class Daemon:
             self.desktop.live("")
         if text:
             self.last = text
+            self.update_bar()
             self.spawn(self.finish(text, self.rephrase_next))
         elif reason:
             self.desktop.hide()

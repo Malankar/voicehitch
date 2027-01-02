@@ -448,6 +448,13 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         daemon.render()
         self.assertIsNone(daemon.limit)
 
+    async def test_the_menu_shows_a_changed_setting(self):
+        daemon = vh.Daemon()
+        daemon.session = FakeSession(vh.State.READY)
+        for value, expected in (("on", True), ("off", False)):
+            daemon.command("translate", value)
+            self.assertIs(json.loads(vh.BAR.read_text())["translate"], expected)
+
     async def voice_dictation(self, *heard):
         """Starts one by voice and hears these words. Returns what the session was told and the text."""
         daemon, told, texts = vh.Daemon(), [], []

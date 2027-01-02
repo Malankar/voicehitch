@@ -57,8 +57,10 @@ in front, the text stays on the clipboard and a notification says so.
 
 The waveform icon in the bar shows the state. It is grey when dictation is not
 ready and coloured while it records, with "Hands-free" beside it in that mode.
-Click it to start or stop hands-free mode. Right-click it during a recording to
-have the text polished before it is pasted.
+Click it to start or stop hands-free mode. Right-click it for the menu: copy the
+last transcript, choose the provider, turn settings on or off, and open the audio
+panel to choose the microphone. During a recording, a right-click has the text
+polished before it is pasted instead.
 
 `voicehitch --help` lists all commands. The useful ones:
 
@@ -132,11 +134,11 @@ document until the final text is pasted. `install.sh` compiles it, which needs
 | Claude | Yes |
 | Gemini | Built, but recording is not tested yet |
 | ChatGPT | No |
-| Translate to English, rephrase | Yes, by command; rephrase also by right-click on the icon. No Shift tap |
-| Old clipboard comes back, copy the last transcript | Yes (`voicehitch last`) |
+| Translate to English, rephrase | Yes. Translate is in the icon's menu; rephrase is a command, also by right-click on the icon. No Shift tap |
+| Old clipboard comes back, copy the last transcript | Yes, in the icon's menu or with `voicehitch last` |
 | Starts at login, starts again after a failure | Yes |
 | Choose the keys in a menu | No, change them in Hyprland. There is no Fn key: most Linux laptops do not report it |
-| Choose the microphone in a menu | No, it uses the default one from Omarchy's audio panel |
+| Choose the microphone in a menu | The menu opens Omarchy's audio panel. VoiceHitch uses the default microphone from there |
 | Start and stop by voice | Yes, see above. "Stop dictation" does not start a recording, as it does on the Mac |
 | Countdown for the last 30 seconds of hands-free mode | Yes |
 | Pill with bars that move with your voice | Yes. It always names `Alt + Space` as the key that stops hands-free mode. Without Omarchy's shell, messages show the state |
