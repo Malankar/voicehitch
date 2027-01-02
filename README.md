@@ -100,7 +100,8 @@ VoiceHitch checks this at launch and tells you what is missing.
    xattr -d com.apple.quarantine /Applications/VoiceHitch.app
    ```
 
-3. Open VoiceHitch, then allow the microphone and Accessibility.
+3. Open VoiceHitch, then allow the microphone and Accessibility. macOS asks for
+   Speech Recognition only if you turn on `Start by saying "Start dictation"`.
 
 See [docs/INSTALL.md](docs/INSTALL.md) for the no-Terminal way, upgrading and
 uninstalling.
@@ -108,9 +109,10 @@ uninstalling.
 ## Use
 
 1. Click into any text box.
-2. Hold Fn. Wait for the red "Recording…" pill, then speak. The words are
-   typed at your cursor as you speak. With Gemini the pill first says
-   "Connecting…" for about half a second; words spoken then are not heard.
+2. Hold Fn. Wait for the pill with the red glow, then speak. Its bars move with
+   your voice, and the words are typed at your cursor as you speak. With Gemini
+   the pill is first amber and says "Wait…" for about half a second; words spoken
+   then are not heard.
    With ChatGPT the words come a few at a time, one to two seconds later.
 3. Release Fn. About a second later the text is complete.
 
@@ -145,6 +147,40 @@ For long dictations, use hands-free mode: double-tap Fn, speak as long as you
 like, then tap Fn once to stop. Hands-free recordings stop by themselves after
 5 minutes; the pill counts down the last 30 seconds.
 
+You can also start hands-free mode with your voice. Turn on
+`Start by saying "Start dictation"` in the menu and allow Speech Recognition. Then:
+
+1. Say "Start dictation" on its own and wait for the red pill. You also hear a short sound.
+2. Speak, for example "the login page shows an error when I press Enter".
+3. Say "Stop dictation" or tap Fn to stop. The text is then completed, without
+   the words "Stop dictation".
+
+You can also just stop speaking. The recording then stops 5 seconds after your
+last word. If your last word asks for more, such as "because", "and" or "um", it
+waits 15 seconds, so you can think. The pill counts down the last 3 seconds;
+speak to go on. If you say nothing for 10 seconds after the sound, the recording
+is thrown away.
+
+Some things to know about "Start dictation":
+
+- It is off by default. While it is on, the microphone stays on and macOS shows
+  its orange dot. It goes off while the screen is locked or the Mac sleeps.
+- While VoiceHitch waits for the phrase, Apple's speech recogniser works on your
+  Mac only. That sound is not sent anywhere, and the words are not saved.
+- Make a short pause before and after "Start dictation". In a sentence, such as
+  "Can you start dictation for me?", it does nothing.
+- "Stop dictation" works at the end of a sentence too. It does nothing when more
+  words follow, as in "Stop dictation at noon".
+- While nothing is recorded, "Stop dictation" starts a recording too, because the
+  speech recogniser sometimes mixes up "start" and "stop".
+- Words spoken before the red pill are not typed.
+- People talking or music near you count as speech, so the recording may not
+  stop by itself. Tap Fn then.
+- The longer wait and "Stop dictation" work in English only. In other
+  languages every pause is 5 seconds.
+- Hands-free mode started with a key does not stop on a pause or on "Stop
+  dictation".
+
 When a text box has focus, the text is pasted and nothing else appears. If the
 app does not tell macOS what has focus (some terminals and other apps), the
 text is pasted too.
@@ -164,7 +200,7 @@ closes after 5 seconds, or 2 seconds after you move the mouse off it. If a
 paste ever lands nowhere, "Copy last transcript" in the menu still has the text.
 
 The menu-bar icon shows the state, the last result, "Provider", "Dictation key",
-"Hands-free key", "Microphone", "Translate to English", "Copy last transcript",
+"Hands-free key", `Start by saying "Start dictation"`, "Microphone", "Translate to English", "Copy last transcript",
 "Start at login", the app version, "Check for Updates…" and "Send Feedback…".
 If the hidden session fails to start, a "Try Again" item appears under
 the status line.
@@ -205,7 +241,7 @@ fails or takes more than 20 seconds (30 with Gemini or ChatGPT), the original te
 pasted.
 
 To get a polished version of what you said, tap Shift once while recording,
-either while holding Fn or in hands-free mode. The pill shows "· Rephrase", and
+either while holding Fn or in hands-free mode. The pill shows "✦ Rephrase", and
 a second tap turns it off again. When the recording stops, the app asks the same
 model (one call) to fix the grammar, drop filler words and make the text clear
 and professional, then pastes the result. For example, "so um I
