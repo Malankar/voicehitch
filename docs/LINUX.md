@@ -132,7 +132,7 @@ document until the final text is pasted. `install.sh` compiles it, which needs
 | Hold to talk, hands-free mode | Yes, on Omarchy's dictation keys |
 | Words appear while you speak | Yes, see above |
 | Claude | Yes |
-| Gemini | Built, but recording is not tested yet |
+| Gemini | Yes, tested with Antigravity CLI 1.6.4 |
 | ChatGPT | No |
 | Translate to English, rephrase | Yes. Translate is in the icon's menu; rephrase is a command, also by right-click on the icon. No Shift tap |
 | Old clipboard comes back, copy the last transcript | Yes, in the icon's menu or with `voicehitch last` |

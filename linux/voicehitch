@@ -232,6 +232,8 @@ class Screen:
         self.rows, self.columns = rows, columns
         self.cells = [self._blank() for _ in range(rows)]
         self.row = self.column = 0
+        # The rows that scroll. The Antigravity CLI makes room for a new line this way.
+        self.top, self.bottom = 0, rows - 1
         self.wrap_pending = False
         self.last_drawn = " "
         # The Antigravity CLI hides the cursor while it draws, so there a hidden cursor
@@ -297,16 +299,16 @@ class Screen:
 
     def _line_feed(self):
         self.wrap_pending = False
-        if self.row == self.rows - 1:
-            self._shift(0, self.rows - 1, 1)
-        else:
+        if self.row == self.bottom:
+            self._shift(self.top, self.bottom, 1)
+        elif self.row < self.rows - 1:
             self.row += 1
 
     def _reverse_line_feed(self):
         self.wrap_pending = False
-        if self.row == 0:
-            self._shift(self.rows - 1, 0, 1)
-        else:
+        if self.row == self.top:
+            self._shift(self.bottom, self.top, 1)
+        elif self.row > 0:
             self.row -= 1
 
     def _tab(self, count):
@@ -364,14 +366,18 @@ class Screen:
         elif final == "P":
             del line[column:column + count]
             line += [" "] * (self.columns - len(line))
-        elif final == "L":
-            self._shift(self.rows - 1, row, min(count, self.rows - row))
-        elif final == "M":
-            self._shift(row, self.rows - 1, min(count, self.rows - row))
+        elif final in "LM" and self.top <= row <= self.bottom:
+            source, target = (self.bottom, row) if final == "L" else (row, self.bottom)
+            self._shift(source, target, min(count, self.bottom - row + 1))
         elif final == "S":
-            self._shift(0, self.rows - 1, count)
+            self._shift(self.top, self.bottom, count)
         elif final == "T":
-            self._shift(self.rows - 1, 0, count)
+            self._shift(self.bottom, self.top, count)
+        elif final == "r":
+            top, bottom = count - 1, (numbers[1] if len(numbers) > 1 else 0) or self.rows
+            if top < min(bottom, self.rows) - 1:
+                self.top, self.bottom = top, min(bottom, self.rows) - 1
+                self._move(0, 0)
         elif final == "X":
             self._clear(row, column, column + count)
         elif final == "K":

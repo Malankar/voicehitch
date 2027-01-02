@@ -55,6 +55,9 @@ class ScreenTests(unittest.TestCase):
             ("a\r\nb\r\nc\x1b[2;1H\x1b[L\x1b[1;1H\x1b[M", ["", "b", "c"]),
             ("ab\r\ncd\r\nef\x1b[2;1H\x1b[J", ["ab", "", ""]),
             ("ab\r\ncd\r\nef\x1b[2;1H\x1b[1J", ["", " d", "ef"]),
+            ("a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[3;1H\nx\x1b[r\x1b[4;2Hy", ["a", "c", "x", "dy"]),
+            ("a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[2;1H\x1bMx", ["a", "x", "b", "d"]),
+            ("a\r\nb\r\nc\r\nd\x1b[1;3r\x1b[2;1H\x1b[L\x1b[4;1H\x1b[L", ["a", "", "b", "d"]),
         ]:
             with self.subTest(text=text[:40]):
                 self.assertEqual(screen(text).lines[:len(lines)], lines)
@@ -82,6 +85,14 @@ class ScreenTests(unittest.TestCase):
         for byte in finished.encode():
             by_byte.feed(bytes([byte]))
         self.assertEqual(by_byte.lines, screen(finished).lines)
+
+    def test_gemini_makes_room_by_scrolling(self):
+        """What the Antigravity CLI 1.6.4 draws on F5 when its box is at the bottom."""
+        full = screen("\r\n" * 26 + f"{RULE}\r\n{HINT}\r\n{RULE}\r\n? for shortcuts\x1b[28;3H")
+        full.feed("\x1b[7;29r\x1b[29;1H\n\x1b[;r\x1b[29;3HConnecting...\x1b[27;3H".encode())
+        self.assertEqual(full.gemini_box(), ("", "connecting"))
+        full.feed("\r\n\n● Recording 00:00\x1b[27;3H".encode())
+        self.assertEqual(full.gemini_box(), ("", "recording"))
 
     def test_claude_box(self):
         def box(text, cursor):
