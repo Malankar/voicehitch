@@ -38,6 +38,8 @@ import subprocess
 import sys
 import termios
 import time
+from array import array
+from collections import deque
 from pathlib import Path
 
 HOME = Path.home()
@@ -61,6 +63,10 @@ MIN_RECORDING = 0.7
 HANDS_FREE_LIMIT = 5 * 60
 # The last part of that time is counted down on the screen.
 LIMIT_COUNTDOWN = 30
+# The pill says how to stop for this long, and then shows only the key. It is the
+# key that Omarchy binds to hands-free mode.
+HINT = 3
+HANDS_FREE_KEY = "Alt + Space"
 COLUMNS = 110
 
 # Denies the Antigravity CLI every kind of tool: for the translate and rephrase
@@ -1250,6 +1256,90 @@ class Listener:
             await process.wait()
 
 
+# --- The recording pill -------------------------------------------------------
+
+
+def recording_pill(listening, hands_free, hint=False, pause=None, left=None, rephrase=False):
+    """What the pill shows during a recording: its bars, and the words and keys
+    beside them. The same as PillContent.recording in main.swift."""
+    if not listening:
+        return {"bars": "waiting", "items": [["dim", "Wait…"]]}
+    mark = [["rephrase", "✦ Rephrase"]] if rephrase else []
+    if pause:
+        return {"bars": "resting", "items": [["text", f"Stopping in {pause}"]] + mark}
+    if not hands_free:
+        return {"bars": "voice", "items": mark}
+    key = ["key", HANDS_FREE_KEY]
+    if left:
+        return {"bars": "voice", "items": [["text", f"0:{left:02} left"], key] + mark}
+    return {"bars": "voice", "items": ([["dim", "Press"], key, ["dim", "to stop"]] if hint else [key]) + mark}
+
+
+class VoiceScale:
+    """Turns loudness into the height of the bars, from 0 to 1. It compares with the
+    quiet and the loud moments of the last 10 seconds, so that a quiet microphone
+    moves the bars too and the noise of a room does not."""
+
+    def __init__(self):
+        self.levels = deque()
+        self.start = None
+
+    def height(self, decibels, now):
+        level = max(decibels, -70)
+        self.levels.append((now, level))
+        while now - self.levels[0][0] > 10:
+            self.levels.popleft()
+        if self.start is None:
+            self.start = now
+        room = min(level for _, level in self.levels)
+        # Someone may speak from the first moment, before there was any quiet.
+        if now - self.start < 1.5:
+            room = min(room, -50)
+        quiet = room + 5
+        loud = max(max(level for _, level in self.levels), quiet + 12)
+        return min(max((level - quiet) / (loud - quiet), 0), 1)
+
+
+class VoiceMeter:
+    """Measures how loud the microphone is while a dictation records, because the AI
+    tool does not tell. Only the loudness is used: the sound is not kept or sent."""
+
+    PIECE = 1280  # Bytes: 40 milliseconds at 16,000 samples a second.
+
+    def __init__(self, on_level):
+        self.on_level = on_level
+        self.job = None
+
+    def start(self):
+        if not self.job:
+            self.job = asyncio.create_task(self._run())
+
+    def stop(self):
+        if self.job:
+            self.job.cancel()
+            self.job = None
+
+    async def _run(self):
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "parec", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=40",
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return  # The pill then makes a calm movement.
+        try:
+            scale = VoiceScale()
+            while True:
+                samples = array("h", await process.stdout.readexactly(self.PIECE))
+                loudness = math.sqrt(math.sumprod(samples, samples) / len(samples)) / 32768
+                self.on_level(scale.height(20 * math.log10(loudness + 1e-6), time.monotonic()))
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
 # --- The desktop: messages, clipboard, paste ----------------------------------
 
 
@@ -1265,6 +1355,9 @@ class Desktop:
         self.words_changed = asyncio.Event()
         self.words_shown = False
         self.words_lock = asyncio.Lock()
+        # The connections of the recording pill in Omarchy's shell, and what it shows.
+        self.pills = set()
+        self.pill = {}
 
     def live(self, words):
         """Shows words in the text box with focus, until the next ones."""
@@ -1295,15 +1388,45 @@ class Desktop:
                                  "io.github.malankar.VoiceHitch.LiveText", "Show", "s", words])
             self.words_shown = code == 0 and bool(words)
 
-    def show(self, message, icon="microphone", seconds=0):
-        """Shows a few words, until the next ones when `seconds` is 0. Omarchy's
-        on-screen display cuts off more than about 20 characters."""
+    def show(self, message, icon="microphone", seconds=0, pill=None):
+        """Shows the pill, or a few words where there is none. They stay until the
+        next ones when `seconds` is 0. Omarchy's on-screen display cuts off more
+        than about 20 characters."""
+        pill = {**(pill or {"bars": "dot", "items": [["text", message]]}), "seconds": seconds}
+        if self.pills:
+            if pill != self.pill or seconds:
+                self.tell_pills(pill)
+            self.pill = pill
+            return
+        self.pill = pill
         self.message = (message, icon, seconds)
         self.changed.set()
 
     def hide(self):
-        self.message = None
-        self.changed.set()
+        self.pill = {}
+        self.tell_pills({})
+        if not self.pills:
+            self.message = None
+            self.changed.set()
+
+    def tell_pills(self, message):
+        for writer in self.pills:
+            # A pill that stopped reading gets no more, so nothing piles up here.
+            if writer.transport.get_write_buffer_size() < 65536:
+                writer.write(json.dumps(message).encode() + b"\n")
+
+    async def serve_pill(self, reader, writer):
+        """Keeps a pill up to date until it goes away."""
+        self.pills.add(writer)
+        if self.message:  # It takes over from the on-screen display.
+            self.message = None
+            self.changed.set()
+        if self.pill and not self.pill["seconds"]:
+            writer.write(json.dumps(self.pill).encode() + b"\n")
+        try:
+            await reader.read()
+        finally:
+            self.pills.discard(writer)
 
     async def locked(self):
         """True while Hyprland's screen is locked."""
@@ -1419,8 +1542,10 @@ class Daemon:
         self.hands_free = False
         # Runs during a hands-free recording and ends it in time.
         self.limit = None
-        # What it counts down now, for the screen.
-        self.countdown = None
+        # What it says now: the seconds that a pause or the time limit leaves, and
+        # whether the pill explains how to stop.
+        self.notice = {}
+        self.meter = VoiceMeter(lambda level: self.desktop.tell_pills({"level": round(level, 3)}))
         self.by_voice = False
         # Only for a dictation started by voice, from the moment the tool listens.
         self.pause = None
@@ -1442,14 +1567,18 @@ class Daemon:
             self.desktop.live("")
         if session.state is not State.RECORDING:
             self.recording_over()
+        elif session.listening and self.desktop.pills:
+            self.meter.start()
         if session.state is State.RECORDING:
             if self.hands_free and not self.limit:
                 self.limit = asyncio.create_task(self.watch_hands_free())
-            text = "Rephrase" if self.rephrase_next else "Recording"
-            show(self.countdown or (text + (", hands-free" if self.hands_free else "…")) if session.listening
-                 else "Connecting…")
+            pause, left = self.notice.get("pause"), self.notice.get("left")
+            text = (f"Stopping in {pause}" if pause else f"0:{left:02} left" if left else
+                    ("Rephrase" if self.rephrase_next else "Recording") + (", hands-free" if self.hands_free else "…"))
+            show(text if session.listening else "Connecting…", pill=recording_pill(
+                session.listening, self.hands_free, rephrase=self.rephrase_next, **self.notice))
         elif session.state is State.TRANSCRIBING:
-            show("Transcribing…")
+            show("Transcribing…", pill={"bars": "working", "items": []})
         elif session.state is State.CANCELLING:
             show("Heard nothing" if self.heard_nothing else "Too short", "microphone-off", 2)
         elif session.state is State.READY and not self.announced:
@@ -1465,7 +1594,8 @@ class Daemon:
         if self.limit:
             self.limit.cancel()
             self.limit = None
-        self.countdown = None
+        self.meter.stop()
+        self.notice = {}
         if self.pause:
             self.pause = None
             self.voice_ended = time.monotonic()
@@ -1475,8 +1605,11 @@ class Daemon:
         """Ends a hands-free recording after the time limit. One that was started
         by voice also ends after a pause or "Stop dictation"."""
         started = time.monotonic()
+        listening_since = None
         while True:
             now = time.monotonic()
+            if listening_since is None and self.session.listening:
+                listening_since = now
             left = HANDS_FREE_LIMIT - (now - started)
             if left <= 0:
                 self.session.end()
@@ -1497,10 +1630,10 @@ class Daemon:
                 return
             pause = self.pause.countdown(now) if self.pause else None
             seconds = math.ceil(left)
-            countdown = (f"Stopping in {pause}" if pause else
-                         f"0:{seconds:02} left" if seconds <= LIMIT_COUNTDOWN else None)
-            if countdown != self.countdown:
-                self.countdown = countdown
+            notice = {"pause": pause, "left": seconds if seconds <= LIMIT_COUNTDOWN else None,
+                      "hint": listening_since is not None and now - listening_since < HINT}
+            if notice != self.notice:
+                self.notice = notice
                 self.render()
             await asyncio.sleep(0.1)
 
@@ -1650,7 +1783,8 @@ class Daemon:
         note = None
         to_english = self.settings.translate and needs_translation(text)
         if rephrase or to_english:
-            self.desktop.show("Rephrasing…" if rephrase else "Translating…")
+            doing = "Rephrasing…" if rephrase else "Translating…"
+            self.desktop.show(doing, pill={"bars": "working", "items": [["dim", doing]]})
             started = time.monotonic()
             better = await polish(self.session.provider, self.session.tool, text, rephrase, to_english)
             log(f"{'rephrase' if rephrase else 'translation'} {'done' if better else 'failed'} "
@@ -1673,6 +1807,9 @@ class Daemon:
     async def answer(self, reader, writer):
         with contextlib.suppress(ConnectionError, ValueError, TimeoutError):
             name, *values = json.loads(await asyncio.wait_for(reader.readline(), 2))
+            if name == "watch":
+                await self.desktop.serve_pill(reader, writer)
+                return
             writer.write(self.command(name, *values).encode())
             await writer.drain()
         writer.close()

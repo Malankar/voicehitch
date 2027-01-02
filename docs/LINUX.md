@@ -1,7 +1,7 @@
 # VoiceHitch on Omarchy (Linux)
 
 The Linux version is one Python file, [`linux/voicehitch`](../linux/voicehitch),
-with an icon for Omarchy's bar and a small add-on for `fcitx5`, the input method
+with an icon for Omarchy's bar, a recording pill and a small add-on for `fcitx5`, the input method
 that Omarchy runs.
 It uses the same trick as the Mac app: a hidden session of an AI tool you
 already have does the speech-to-text. It needs nothing that Omarchy does not
@@ -48,7 +48,8 @@ To go back, run the same command with the name of the other tool, for example
 | Hold `Right Alt` | Record while you hold the key |
 | `Alt + Space` | Start recording; press again to stop. Stops by itself after 5 minutes, or after a minute of silence. The last 30 seconds are counted down |
 
-Click into a text box, wait for "Recording…" and speak. The words appear in the
+Click into a text box, wait for the pill with the red glow and speak. Its bars move
+with your voice. The words appear in the
 text box, underlined, while you speak. About half a second after you stop, the
 final text replaces them. Your old clipboard comes back after the paste. If
 it held several formats, only the picture or the text comes back. With no window
@@ -88,7 +89,7 @@ Arch's own packages, and its English model (40 MB to download, 68 MB on disk):
 voicehitch voice on
 ```
 
-1. Say "Start dictation" on its own. Wait for "Recording, hands-free" and a short sound.
+1. Say "Start dictation" on its own. Wait for the red pill and a short sound.
 2. Speak.
 3. Say "Stop dictation", or press `Alt + Space`. The words "Stop dictation" are not
    in the text.
@@ -138,7 +139,7 @@ document until the final text is pasted. `install.sh` compiles it, which needs
 | Choose the microphone in a menu | No, it uses the default one from Omarchy's audio panel |
 | Start and stop by voice | Yes, see above. "Stop dictation" does not start a recording, as it does on the Mac |
 | Countdown for the last 30 seconds of hands-free mode | Yes |
-| Pill with bars that move with your voice | No, Omarchy's own on-screen display shows the state |
+| Pill with bars that move with your voice | Yes. It always names `Alt + Space` as the key that stops hands-free mode. Without Omarchy's shell, messages show the state |
 | Box with a Copy button when no text box has focus | No. With no window in front, the text is copied and a notification says so |
 | Automatic updates | No, run `git pull` and `./linux/install.sh` |
 | Send Feedback | No |

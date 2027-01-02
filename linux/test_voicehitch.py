@@ -4,6 +4,7 @@ import ast
 import asyncio
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -396,6 +397,30 @@ class VoiceTests(unittest.TestCase):
             self.assertEqual(vh.without_stop_phrase(text), rest)
 
 
+class PillTests(unittest.TestCase):
+    def test_what_it_says(self):
+        for expected, state in {
+            "waiting: Wait…": dict(listening=False, hands_free=True, hint=True),
+            "voice:": dict(listening=True, hands_free=False),
+            "voice: Press [Alt + Space] to stop": dict(listening=True, hands_free=True, hint=True),
+            "voice: [Alt + Space] ✦ Rephrase": dict(listening=True, hands_free=True, rephrase=True),
+            "resting: Stopping in 3": dict(listening=True, hands_free=True, hint=True, pause=3, left=20),
+            "voice: 0:09 left [Alt + Space]": dict(listening=True, hands_free=True, left=9),
+        }.items():
+            pill = vh.recording_pill(**state)
+            words = [f"[{text}]" if kind == "key" else text for kind, text in pill["items"]]
+            self.assertEqual(" ".join([pill["bars"] + ":"] + words), expected)
+
+    def test_bars_follow_the_voice(self):
+        for name, quiet, voice in (("quiet microphone", -62, -45), ("noisy room", -35, -15)):
+            with self.subTest(name):
+                scale = vh.VoiceScale()
+                for step in range(100):
+                    scale.height(quiet, step * 0.04)
+                loud = [scale.height(voice, 4 + step * 0.04) for step in range(10)][-1]
+                self.assertEqual((loud, scale.height(quiet, 4.5)), (1, 0))
+
+
 class FakeSession:
     provider, problem, listening = vh.Provider.CLAUDE, None, True
 
@@ -475,6 +500,34 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(2)
             watch.cancel()
         self.assertEqual(calls, ["open", "closed"])
+
+    async def test_the_pill_replaces_the_on_screen_display(self):
+        daemon = vh.Daemon()
+        daemon.meter.start = lambda: None
+        daemon.session = FakeSession(vh.State.RECORDING)
+        daemon.render()
+        self.assertEqual(daemon.desktop.message[0], "Recording…")
+        path = ROOT / "pill"
+        async with await asyncio.start_unix_server(daemon.answer, path):
+            reader, writer = await asyncio.open_unix_connection(path)
+            writer.write(b'["watch"]\n')
+
+            async def told():
+                return json.loads(await asyncio.wait_for(reader.readline(), 2))
+
+            # One that connects during a recording shows it at once.
+            self.assertEqual((await told())["bars"], "voice")
+            self.assertIsNone(daemon.desktop.message)
+            daemon.session.state = vh.State.TRANSCRIBING
+            daemon.render()
+            self.assertEqual((await told())["bars"], "working")
+            self.assertIsNone(daemon.desktop.message)
+            daemon.desktop.hide()
+            self.assertEqual(await told(), {})
+            writer.close()
+            await asyncio.sleep(0.1)
+            daemon.render()
+            self.assertEqual(daemon.desktop.message[0], "Transcribing…")
 
     async def test_a_key_dictation_ignores_pauses(self):
         daemon = vh.Daemon()
