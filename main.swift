@@ -264,6 +264,9 @@ struct TerminalScreen {
     private var cells: [[Unicode.Scalar]]
     private var row = 0
     private var column = 0
+    /// The rows that scroll. The Antigravity CLI makes room for a new line this way.
+    private var top = 0
+    private var bottom: Int
     /// The last column was just written: the next character goes to the next row.
     private var wrapPending = false
     /// The character drawn last, for the sequence that repeats it.
@@ -282,6 +285,7 @@ struct TerminalScreen {
     init(rows: Int, columns: Int) {
         self.rows = rows
         self.columns = columns
+        bottom = rows - 1
         cells = Array(repeating: Array(repeating: " ", count: columns), count: rows)
     }
 
@@ -357,10 +361,9 @@ struct TerminalScreen {
 
     private mutating func lineFeed() {
         wrapPending = false
-        if row == rows - 1 {
-            cells.removeFirst()
-            cells.append(Array(repeating: " ", count: columns))
-        } else {
+        if row == bottom {
+            shiftRows(from: top, to: bottom, count: 1)
+        } else if row < rows - 1 {
             row += 1
         }
     }
@@ -379,13 +382,12 @@ struct TerminalScreen {
         }
     }
 
-    /// Moves up one row; at the top the screen scrolls down.
+    /// Moves up one row; at the top the rows scroll down.
     private mutating func reverseLineFeed() {
         wrapPending = false
-        if row == 0 {
-            cells.removeLast()
-            cells.insert(Array(repeating: " ", count: columns), at: 0)
-        } else {
+        if row == top {
+            shiftRows(from: bottom, to: top, count: 1)
+        } else if row > 0 {
             row -= 1
         }
     }
@@ -429,10 +431,16 @@ struct TerminalScreen {
         case "P":
             cells[row].removeSubrange(column..<min(column + count, columns))
             cells[row] += Array(repeating: " ", count: columns - cells[row].count)
-        case "L": shiftRows(from: rows - 1, to: row, count: min(count, rows - row))
-        case "M": shiftRows(from: row, to: rows - 1, count: min(count, rows - row))
-        case "S": shiftRows(from: 0, to: rows - 1, count: count)
-        case "T": shiftRows(from: rows - 1, to: 0, count: count)
+        case "L" where (top...bottom).contains(row): shiftRows(from: bottom, to: row, count: min(count, bottom - row + 1))
+        case "M" where (top...bottom).contains(row): shiftRows(from: row, to: bottom, count: min(count, bottom - row + 1))
+        case "S": shiftRows(from: top, to: bottom, count: count)
+        case "T": shiftRows(from: bottom, to: top, count: count)
+        case "r":
+            let last = min(numbers.count > 1 && numbers[1] > 0 ? numbers[1] : rows, rows)
+            if count < last {
+                (top, bottom) = (count - 1, last - 1)
+                moveTo(row: 0, column: 0)
+            }
         case "X": clear(row: row, from: column, through: min(column + count, columns) - 1)
         case "H", "f": moveTo(row: count - 1, column: min(max(numbers.count > 1 ? numbers[1] : 1, 1), columns) - 1)
         case "K":
@@ -2841,6 +2849,19 @@ func runLogicChecks() -> Bool {
     check("a Claude Code box is not a Gemini box", placeholder.geminiBox() == nil)
     check("erase characters", screen("abcdef\r\u{1B}[2C\u{1B}[3X").lines.first == "ab   f")
     check("reverse line feed moves up", screen("a\r\nb\u{1B}Mc").lines.prefix(2) == ["ac", "b"])
+    let four = "a\r\nb\r\nc\r\nd"
+    check("only the scroll region scrolls up",
+          screen(four + "\u{1B}[2;3r\u{1B}[3;1H\nx\u{1B}[r\u{1B}[4;2Hy").lines.prefix(4) == ["a", "c", "x", "dy"])
+    check("only the scroll region scrolls down",
+          screen(four + "\u{1B}[2;3r\u{1B}[2;1H\u{1B}Mx").lines.prefix(4) == ["a", "x", "b", "d"])
+    check("rows are inserted only inside the scroll region",
+          screen(four + "\u{1B}[1;3r\u{1B}[2;1H\u{1B}[L\u{1B}[4;1H\u{1B}[L").lines.prefix(4) == ["a", "", "b", "d"])
+    // What the Antigravity CLI 1.6.4 draws on F5 when its box is at the bottom.
+    var full = screen(String(repeating: "\r\n", count: 26) + "\(rule)\r\n\(hint)\r\n\(rule)\r\n? for shortcuts\u{1B}[28;3H")
+    full.feed(Array("\u{1B}[7;29r\u{1B}[29;1H\n\u{1B}[;r\u{1B}[29;3HConnecting...\u{1B}[27;3H".utf8))
+    check("the box is found after the CLI made room by scrolling", full.geminiBox()?.status == .connecting)
+    full.feed(Array("\r\n\n● Recording 00:00\u{1B}[27;3H".utf8))
+    check("the recording is seen after the CLI made room by scrolling", full.geminiBox()?.status == .recording)
 
     check("a back-tab before the last word leaves no gap",
           screen(gemini("  Finishing up... enter or f5 to insert what you have · esc to discard",
