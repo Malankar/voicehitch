@@ -15,16 +15,21 @@ it over a socket. Omarchy's dictation keys run those commands through
 `omarchy-dictation-voicehitch`.
 
 Only the Python standard library is used, and everything runs on one event loop.
+The one exception is the optional start by voice: `voicehitch listen`, a separate
+process, hears "Start dictation" with Vosk, a speech recogniser that works offline.
 """
 
 import asyncio
 import contextlib
 import enum
 import fcntl
+import importlib.util
 import json
+import math
 import os
 import pty
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -46,11 +51,16 @@ TRANSCRIPT = RUNTIME / f"transcript-{os.getpid()}"
 SESSION_DIR = STATE / "session"
 # What the icon in Omarchy's bar shows. Never a transcript.
 BAR = STATE / "bar.json"
+# The offline recogniser's English model. `install.sh --voice` puts it here.
+VOICE_MODEL = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "voicehitch" / "voice-model"
+START_SOUND = "/usr/share/sounds/freedesktop/stereo/message.oga"
 
 # Recordings shorter than this are treated as accidental and cancelled.
 MIN_RECORDING = 0.7
 # Recordings started with `toggle` stop on their own after this long.
 HANDS_FREE_LIMIT = 5 * 60
+# The last part of that time is counted down on the screen.
+LIMIT_COUNTDOWN = 30
 COLUMNS = 110
 
 # Denies the Antigravity CLI every kind of tool: for the translate and rephrase
@@ -190,12 +200,13 @@ class Settings:
         self.provider = Provider(saved["provider"]) if saved.get("provider") in names else Provider.CLAUDE
         self.translate = saved.get("translate") is True
         self.live = saved.get("live") is not False
+        self.voice = saved.get("voice") is True
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps({"provider": self.provider.value, "translate": self.translate,
-                                         "live": self.live}, indent=2) + "\n")
+                                         "live": self.live, "voice": self.voice}, indent=2) + "\n")
         temporary.replace(self.path)
 
 
@@ -978,6 +989,267 @@ async def polish(provider, tool, text, rephrase, to_english):
     return polish_answer(provider, output, field) if code == 0 else None
 
 
+# --- Start and stop by voice --------------------------------------------------
+# The rules and times are the ones in main.swift. Times are in seconds.
+
+# This long without a new word is a silence.
+SILENCE = 0.7
+START_PHRASE = ["start", "dictation"]
+STOP_PHRASE = ["stop", "dictation"]
+# A late "stop dictation" can sound like "start", so the phrase is ignored this
+# long after a dictation that was started by voice.
+AFTER_DICTATION = 5
+# Words that hardly ever end a sentence. Words such as "on" and "in" are not here,
+# because "turn it on" is complete.
+UNFINISHED = frozenset("""and but or because so if unless although whether than the a an my your our their of to
+    with from into um umm uh uhm erm er hmm""".split())
+
+
+def without_stop_phrase(text):
+    """The tool may write "start" for "stop" or add a "the". Only for a dictation
+    that the phrase ended."""
+    return re.sub(r"[\s,;:–—-]*\b(stop|start)[\s,.–—-]+(the\s+)?dictati\w*[\s.!?]*$", "", text, flags=re.IGNORECASE)
+
+
+class StartWatch:
+    """Notices "Start dictation" only when it is said alone, with a silence before
+    and after it. "Can you start dictation for me" is normal talk."""
+
+    def __init__(self):
+        self.utterance = None
+        self.changed = float("-inf")
+        self.after_silence = False
+        self.phrase = False
+
+    def words(self, utterance, words, now):
+        """The words so far of one utterance: speech that the recogniser did not split."""
+        if utterance != self.utterance:
+            self.utterance = utterance
+            self.after_silence = now - self.changed >= SILENCE
+        self.changed = now
+        self.phrase = self.after_silence and words == START_PHRASE
+
+    def heard(self, now):
+        """True once, when the silence after the phrase is over."""
+        if not self.phrase or now - self.changed < SILENCE:
+            return False
+        self.phrase = False
+        return True
+
+
+class Verdict(enum.Enum):
+    GO_ON = "go on"
+    PAUSED = "paused"
+    STOP_PHRASE = "stop phrase"
+    HEARD_NOTHING = "heard nothing"
+
+
+class PauseWatch:
+    """Decides when a dictation that was started by voice is over."""
+
+    PAUSE = 5
+    # After a word such as "because", which asks for more.
+    THINKING_PAUSE = 15
+    COUNTDOWN = 3
+    FIRST_WORD = 10
+    # The microphone also hears the sound that says "speak now".
+    START_SOUND = 0.7
+
+    def __init__(self, now):
+        self.since = now
+        self.utterance = None
+        self.before = []
+        self.latest = []
+        self.changed = None
+        self.recogniser_heard = False
+        # Without the recogniser nobody knows when the words stop, so only the
+        # keys and the time limit end the dictation.
+        self.lost = False
+
+    def words(self, utterance, words, now):
+        if now - self.since <= self.START_SOUND:
+            return
+        if utterance != self.utterance:
+            self.utterance = utterance
+            self.before = self.latest
+        self.latest = (self.before + words)[-2:]
+        self.changed = now
+        self.recogniser_heard = True
+
+    def tool_heard(self, now):
+        """The AI tool showed new words. They can be late, so they count only
+        while the recogniser has noticed nothing."""
+        if not self.recogniser_heard:
+            self.changed = now
+
+    def _left(self, now):
+        if self.lost or self.changed is None:
+            return None
+        thinking = self.latest[-1:] and self.latest[-1] in UNFINISHED
+        return (self.THINKING_PAUSE if thinking else self.PAUSE) - (now - self.changed)
+
+    def countdown(self, now):
+        """The seconds to show, or None while the end is not near."""
+        left = self._left(now)
+        return math.ceil(left) if left is not None and 0 < left <= self.COUNTDOWN else None
+
+    def verdict(self, now):
+        if self.lost:
+            return Verdict.GO_ON
+        if self.changed is None:
+            return Verdict.HEARD_NOTHING if now - self.since >= self.FIRST_WORD else Verdict.GO_ON
+        if self.latest == STOP_PHRASE and now - self.changed >= SILENCE:
+            return Verdict.STOP_PHRASE
+        return Verdict.PAUSED if self._left(now) <= 0 else Verdict.GO_ON
+
+
+def voice_problem():
+    """Why starting by voice cannot work, or None."""
+    if importlib.util.find_spec("vosk") and (VOICE_MODEL / "am").is_dir() and shutil.which("parec"):
+        return None
+    return "The offline recogniser is missing. In the voicehitch folder, run: ./linux/install.sh --voice"
+
+
+def listen():
+    """`voicehitch listen`, the daemon's helper. It prints one JSON line for each
+    change: the words of the current utterance, or whether there is a microphone.
+    Nothing is saved or sent anywhere.
+
+    While waiting, the recogniser knows only the two phrases and "something else".
+    A "dictate" line on standard input makes it write all words, a "wait" line ends
+    that. It stops when standard input closes, so it never outlives the daemon."""
+    import vosk
+    vosk.SetLogLevel(-1)
+    rate = 16000
+    model = vosk.Model(str(VOICE_MODEL))
+    phrases = json.dumps([" ".join(START_PHRASE), " ".join(STOP_PHRASE), "[unk]"])
+
+    def waiting():
+        return vosk.KaldiRecognizer(model, rate, phrases)
+
+    def tell(**message):
+        print(json.dumps(message), flush=True)
+
+    recogniser, utterance, known = waiting(), 0, []
+    microphone = None
+    while True:
+        recorder = subprocess.Popen(["parec", f"--rate={rate}", "--channels=1", "--format=s16le", "--latency-msec=50"],
+                                    bufsize=0, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        sound = recorder.stdout.fileno()
+        try:
+            while True:
+                ready = select.select([0, sound], [], [])[0]
+                if 0 in ready:
+                    orders = os.read(0, 1000).split()
+                    if not orders:
+                        return
+                    recogniser = vosk.KaldiRecognizer(model, rate) if orders[-1] == b"dictate" else waiting()
+                    utterance, known = utterance + 1, []
+                if sound not in ready:
+                    continue
+                data = recorder.stdout.read(rate // 10 * 2)  # A tenth of a second.
+                if not data:
+                    break
+                if microphone is not True:
+                    microphone = True
+                    tell(microphone=True)
+                done = recogniser.AcceptWaveform(data)
+                result = json.loads(recogniser.Result() if done else recogniser.PartialResult())
+                # It writes "huh" for steady noise, such as a fan.
+                words = [word for word in result["text" if done else "partial"].split() if word != "huh"]
+                if words and words != known:
+                    known = words
+                    tell(utterance=utterance, words=words)
+                if done:
+                    utterance, known = utterance + 1, []
+        finally:
+            recorder.kill()
+            recorder.wait()
+        if microphone is not False:
+            microphone = False
+            tell(microphone=False)
+        # There is no microphone. Look again in a few seconds.
+        if select.select([0], [], [], 3)[0] and not os.read(0, 1000):
+            return
+
+
+class Listener:
+    """Keeps `voicehitch listen` running while it is wanted."""
+
+    def __init__(self, on_words, on_change):
+        self.on_words = on_words
+        # Called when it starts to hear the microphone or stops hearing it.
+        self.on_change = on_change
+        self.hears = False
+        self.problem = None
+        self.dictating = False
+        self.process = None
+        self.job = None
+
+    def start(self):
+        if not self.job or self.job.done():
+            self.problem = None
+            self.job = asyncio.create_task(self._run())
+
+    def stop(self):
+        if self.job:
+            self.job.cancel()
+            self.job = None
+        self._set_hears(False)
+
+    def dictate(self, on):
+        """Chooses between all words and only the start phrase."""
+        if on is not self.dictating:
+            self.dictating = on
+            self._order()
+
+    def _order(self):
+        if self.process:
+            self.process.stdin.write(b"dictate\n" if self.dictating else b"wait\n")
+
+    def _set_hears(self, hears):
+        if hears is not self.hears:
+            self.hears = hears
+            self.on_change()
+
+    async def _run(self):
+        failures, failed_at = 0, float("-inf")
+        while True:
+            try:
+                await self._listen_once()
+            except (OSError, ValueError) as error:
+                log(f"voice start: {type(error).__name__}")
+            now = time.monotonic()
+            failures = failures + 1 if now - failed_at < 60 else 1
+            failed_at = now
+            log(f"voice start: the recogniser ended ({failures})")
+            if failures > 5:
+                self.problem = "The recogniser keeps failing. Run: voicehitch voice on"
+            self._set_hears(False)
+            if self.problem:
+                self.on_change()
+                return
+            await asyncio.sleep(2 ** (failures - 1))
+
+    async def _listen_once(self):
+        process = self.process = await asyncio.create_subprocess_exec(
+            sys.executable, os.path.abspath(__file__), "listen",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self._order()
+            while line := await process.stdout.readline():
+                message = json.loads(line)
+                if "words" in message:
+                    self.on_words(message["utterance"], message["words"])
+                else:
+                    self._set_hears(message["microphone"])
+        finally:
+            self.process = None
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+            await process.wait()
+
+
 # --- The desktop: messages, clipboard, paste ----------------------------------
 
 
@@ -1032,6 +1304,19 @@ class Desktop:
     def hide(self):
         self.message = None
         self.changed.set()
+
+    async def locked(self):
+        """True while Hyprland's screen is locked."""
+        path = f"{os.environ.get('XDG_RUNTIME_DIR')}/hypr/{os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')}/.socket.sock"
+        try:
+            async with asyncio.timeout(2):
+                reader, writer = await asyncio.open_unix_connection(path)
+                writer.write(b"j/locked")
+                answer = await reader.read()
+                writer.close()
+            return json.loads(answer)["locked"] is True
+        except (OSError, ValueError, KeyError, TypeError):  # Another desktop.
+            return False
 
     async def tell(self, message):
         """Sends a sentence as a notification."""
@@ -1132,7 +1417,18 @@ class Daemon:
         self.desktop = Desktop()
         self.session = Session(self.settings.provider, self.render, self.transcribed, self.heard)
         self.hands_free = False
+        # Runs during a hands-free recording and ends it in time.
         self.limit = None
+        # What it counts down now, for the screen.
+        self.countdown = None
+        self.by_voice = False
+        # Only for a dictation started by voice, from the moment the tool listens.
+        self.pause = None
+        self.stop_phrase_heard = False
+        self.heard_nothing = False
+        self.voice_ended = float("-inf")
+        self.start_watch = StartWatch()
+        self.listener = Listener(self.voice_words, self.voice_changed)
         self.rephrase_next = False
         self.last = None
         self.announced = False
@@ -1144,18 +1440,18 @@ class Daemon:
         self.update_bar()
         if session.state in (State.CANCELLING, State.STARTING, State.STOPPED, State.FAILED):
             self.desktop.live("")
-        if session.state is not State.RECORDING and self.limit:
-            self.limit.cancel()
-            self.limit = None
+        if session.state is not State.RECORDING:
+            self.recording_over()
         if session.state is State.RECORDING:
             if self.hands_free and not self.limit:
-                self.limit = asyncio.get_running_loop().call_later(HANDS_FREE_LIMIT, session.end)
+                self.limit = asyncio.create_task(self.watch_hands_free())
             text = "Rephrase" if self.rephrase_next else "Recording"
-            show((text + (", hands-free" if self.hands_free else "…")) if session.listening else "Connecting…")
+            show(self.countdown or (text + (", hands-free" if self.hands_free else "…")) if session.listening
+                 else "Connecting…")
         elif session.state is State.TRANSCRIBING:
             show("Transcribing…")
         elif session.state is State.CANCELLING:
-            show("Too short", "microphone-off", 2)
+            show("Heard nothing" if self.heard_nothing else "Too short", "microphone-off", 2)
         elif session.state is State.READY and not self.announced:
             self.announced = True
             show("VoiceHitch is ready", seconds=2)
@@ -1165,6 +1461,81 @@ class Daemon:
         elif session.state in (State.STARTING, State.STOPPED):
             self.desktop.hide()  # A recording may have been cut off.
 
+    def recording_over(self):
+        if self.limit:
+            self.limit.cancel()
+            self.limit = None
+        self.countdown = None
+        if self.pause:
+            self.pause = None
+            self.voice_ended = time.monotonic()
+        self.listener.dictate(False)
+
+    async def watch_hands_free(self):
+        """Ends a hands-free recording after the time limit. One that was started
+        by voice also ends after a pause or "Stop dictation"."""
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            left = HANDS_FREE_LIMIT - (now - started)
+            if left <= 0:
+                self.session.end()
+                return
+            if self.by_voice and not self.pause and self.session.listening:
+                self.pause = PauseWatch(now)
+                self.pause.lost = not self.listener.hears
+                self.listener.dictate(True)
+                self.spawn(run(["pw-play", START_SOUND]))
+            verdict = self.pause.verdict(now) if self.pause else Verdict.GO_ON
+            if verdict is Verdict.HEARD_NOTHING:
+                self.heard_nothing = True
+                self.session.cancel()
+                return
+            if verdict is not Verdict.GO_ON:
+                self.stop_phrase_heard = verdict is Verdict.STOP_PHRASE
+                self.session.end()
+                return
+            pause = self.pause.countdown(now) if self.pause else None
+            seconds = math.ceil(left)
+            countdown = (f"Stopping in {pause}" if pause else
+                         f"0:{seconds:02} left" if seconds <= LIMIT_COUNTDOWN else None)
+            if countdown != self.countdown:
+                self.countdown = countdown
+                self.render()
+            await asyncio.sleep(0.1)
+
+    def voice_words(self, utterance, words):
+        """The offline recogniser heard something. The words are never logged."""
+        now = time.monotonic()
+        if self.pause:
+            self.pause.words(utterance, words, now)
+        elif not self.listener.dictating:
+            self.start_watch.words(utterance, words, now)
+
+    def voice_changed(self):
+        if self.pause and not self.listener.hears:
+            self.pause.lost = True
+        if self.listener.problem:
+            self.spawn(self.desktop.tell(f"Start by voice is off. {self.listener.problem}"))
+        self.update_bar()
+
+    async def watch_voice(self):
+        """Starts a dictation on "Start dictation". The microphone is closed while
+        the option is off or the screen is locked."""
+        checked = float("-inf")
+        while True:
+            await asyncio.sleep(0.1)
+            now = time.monotonic()
+            if now - checked >= 2:
+                checked = now
+                if not self.settings.voice or await self.desktop.locked():
+                    self.listener.stop()
+                elif not self.listener.problem:
+                    self.listener.start()
+            if (self.start_watch.heard(now) and self.listener.hears and self.session.state is State.READY
+                    and now - self.voice_ended >= AFTER_DICTATION):
+                self.begin(hands_free=True, by_voice=True)
+
     def update_bar(self):
         """Tells the icon in Omarchy's bar."""
         recording = self.session.state is State.RECORDING
@@ -1172,18 +1543,23 @@ class Daemon:
         temporary = BAR.with_suffix(".tmp")
         temporary.write_text(json.dumps({"state": self.session.state.value,
                                          "handsFree": recording and self.hands_free,
+                                         "voice": self.listener.hears,
                                          "rephrase": recording and self.rephrase_next}))
         temporary.replace(BAR)
 
     def heard(self, words):
+        if self.pause:
+            self.pause.tool_heard(time.monotonic())
         # Other scripts take a different number of terminal cells than letters, so the
         # words read from the hidden screen would be wrong.
         if self.settings.live and not needs_translation(words):
             self.desktop.live(words)
 
-    def begin(self, hands_free):
+    def begin(self, hands_free, by_voice=False):
         if self.session.state in (State.READY, State.CANCELLING):
             self.hands_free = hands_free
+            self.by_voice = by_voice
+            self.stop_phrase_heard = self.heard_nothing = False
             self.rephrase_next = False
             self.session.begin()
             return "ok"
@@ -1232,13 +1608,28 @@ class Daemon:
                 self.settings.live = values[0] == "on"
                 self.settings.save()
             return "on" if self.settings.live else "off"
+        elif name == "voice":
+            if values:
+                wanted = values[0] == "on"
+                if wanted and (problem := voice_problem()):
+                    return problem
+                self.settings.voice = wanted
+                self.settings.save()
+                self.listener.problem = None
+                if not wanted:  # The microphone closes now, not at the next check.
+                    self.listener.stop()
+            return "on" if self.settings.voice else "off"
         elif name == "last":
             return self.last or ""
         elif name == "status":
-            return f"{session.provider.value}: {session.problem or session.state.value}"
+            voice = ("" if not self.settings.voice else '\nSay "Start dictation" to start' if self.listener.hears else
+                     f"\nStart by voice: {self.listener.problem or 'no microphone, or the screen is locked'}")
+            return f"{session.provider.value}: {session.problem or session.state.value}{voice}"
         return "ok"
 
     def transcribed(self, text, reason):
+        if text and self.stop_phrase_heard:
+            text = without_stop_phrase(text)
         if not text:
             self.desktop.live("")
         if text:
@@ -1297,11 +1688,12 @@ class Daemon:
         done = asyncio.Event()
         for number in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_running_loop().add_signal_handler(number, done.set)
-        messages = asyncio.gather(self.desktop.show_messages(), self.desktop.show_words())
+        messages = asyncio.gather(self.desktop.show_messages(), self.desktop.show_words(), self.watch_voice())
         server = await asyncio.start_unix_server(self.answer, SOCKET)
         self.session.start()
         await done.wait()
         server.close()
+        self.listener.stop()
         self.session.stop()
         messages.cancel()
         await asyncio.gather(messages, return_exceptions=True)
@@ -1354,6 +1746,7 @@ Usage: voicehitch <command>
   provider [claude|gemini]   Show or choose the AI tool
   translate [on|off]         Turn other scripts into English
   live [on|off]              Show the words in the text box while you speak
+  voice [on|off]             Start by saying "Start dictation"; keeps the microphone open
   trust                      Let the AI tool use VoiceHitch's own empty folder
   restart                    Start the hidden session again
   daemon                     Run in the foreground (the systemd service does this)
@@ -1366,6 +1759,8 @@ COMMANDS = {
     "selftest": tuple(provider.value for provider in Provider),
     "translate": ("on", "off"),
     "live": ("on", "off"),
+    "voice": ("on", "off"),
+    "listen": (),
 }
 
 
@@ -1391,6 +1786,8 @@ def main(arguments):
     os.umask(0o077)
     if name == "daemon":
         asyncio.run(Daemon().serve())
+    elif name == "listen":
+        listen()
     elif name == "selftest":
         return asyncio.run(self_test(Provider(values[0]) if values else Settings().provider))
     else:

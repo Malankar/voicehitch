@@ -14,6 +14,7 @@ BarWidget {
   property string dictation: "stopped"
   property bool handsFree: false
   property bool rephrase: false
+  property bool voice: false
 
   readonly property bool recording: dictation === "recording"
   readonly property bool busy: ["starting", "transcribing", "cancelling"].indexOf(dictation) >= 0
@@ -25,6 +26,7 @@ BarWidget {
     dictation = String(saved.state || "stopped")
     handsFree = saved.handsFree === true
     rephrase = saved.rephrase === true
+    voice = saved.voice === true
   }
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -45,7 +47,7 @@ BarWidget {
     text: root.label && !vertical ? "󱑽 " + root.label : "󱑽"
     active: root.recording
     dimmed: !root.recording && root.dictation !== "ready"
-    tooltipText: strings.t(root.recording ? "tip.recording" : root.busy ? "tip.busy" : root.dictation === "ready" ? "tip.ready" : "tip.off")
+    tooltipText: strings.t(root.recording ? "tip.recording" : root.busy ? "tip.busy" : root.dictation === "ready" ? (root.voice ? "tip.voice" : "tip.ready") : "tip.off")
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         if (root.recording) root.bar.run("voicehitch rephrase")

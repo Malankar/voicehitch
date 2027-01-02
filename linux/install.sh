@@ -1,6 +1,7 @@
 #!/bin/bash
 # Installs VoiceHitch for this user and starts it. Run it again to update.
 # It does not change which dictation tool Omarchy uses; it prints how to.
+# With --voice it also installs the offline recogniser behind "Start dictation".
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +9,11 @@ bin="$HOME/.local/bin"
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 units="$config/systemd/user"
 plugin="malankar.voicehitch"
-library="${XDG_DATA_HOME:-$HOME/.local/share}/voicehitch/livetext.so"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/voicehitch"
+library="$data/livetext.so"
+model="$data/voice-model"
+model_name="vosk-model-small-en-us-0.15"
+model_sha256="30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
 
 restart_fcitx5() {
   systemctl --user --quiet is-active omarchy-fcitx5.service || return 0
@@ -31,11 +36,30 @@ if [[ ${1:-} == "--uninstall" ]]; then
     "$here/livetext.sh" remove
     restart_fcitx5
   fi
+  rm -rf "$model"
   echo "Removed. Your settings stay in ~/.config/voicehitch and ~/.local/state/voicehitch."
   exit 0
-elif (($# > 0)); then
-  echo "Usage: install.sh [--uninstall]" >&2
+elif (($# > 1)) || [[ ${1:-} != "" && ${1:-} != "--voice" ]]; then
+  echo "Usage: install.sh [--voice | --uninstall]" >&2
   exit 1
+fi
+
+if [[ ${1:-} == "--voice" ]]; then
+  if ! python3 -c "import vosk" 2>/dev/null; then
+    command -v pacman >/dev/null || { echo "Install the Python module vosk first." >&2; exit 1; }
+    sudo pacman -S --needed python-vosk
+  fi
+  if [[ ! -d $model/am ]]; then
+    echo "Downloading the English model (40 MB)…"
+    mkdir -p "$data"
+    download=$(mktemp -d "$data/download.XXXXXX")
+    trap 'rm -rf "$download"' EXIT
+    curl -fL --progress-bar -o "$download/model.zip" "https://alphacephei.com/vosk/models/$model_name.zip"
+    echo "$model_sha256  $download/model.zip" | sha256sum --check --quiet
+    python3 -m zipfile -e "$download/model.zip" "$download"
+    rm -rf "$model"
+    mv "$download/$model_name" "$model"
+  fi
 fi
 
 for tool in python3 wl-copy wl-paste; do
@@ -91,6 +115,10 @@ fi
 echo "VoiceHitch is running."
 echo "The first time, allow the AI tool to use VoiceHitch's own empty folder:"
 echo "  voicehitch trust"
+if [[ ${1:-} == "--voice" ]]; then
+  echo "To start by saying \"Start dictation\" (this keeps the microphone open):"
+  echo "  voicehitch voice on"
+fi
 if command -v omarchy-dictation-use >/dev/null; then
   echo "To use it with Omarchy's dictation keys (Right Alt and Alt + Space):"
   echo "  omarchy-dictation-use voicehitch && hyprctl reload"

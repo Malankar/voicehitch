@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -136,10 +137,11 @@ class SettingsTests(unittest.TestCase):
         path = ROOT / "settings" / "config.json"
         settings = vh.Settings(path)
         self.assertEqual((settings.provider, settings.translate), (vh.Provider.CLAUDE, False))
-        settings.provider, settings.translate = vh.Provider.GEMINI, True
+        self.assertFalse(settings.voice)  # An open microphone is a choice.
+        settings.provider, settings.translate, settings.voice = vh.Provider.GEMINI, True, True
         settings.save()
         again = vh.Settings(path)
-        self.assertEqual((again.provider, again.translate), (vh.Provider.GEMINI, True))
+        self.assertEqual((again.provider, again.translate, again.voice), (vh.Provider.GEMINI, True, True))
         for bad in ("", "[]", '{"provider": "other", "translate": "yes"}'):
             path.write_text(bad)
             self.assertEqual(vh.Settings(path).provider, vh.Provider.CLAUDE)
@@ -332,6 +334,68 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("claude auth login", self.session.problem)
 
 
+class VoiceTests(unittest.TestCase):
+    def started(self, *heard):
+        """Whether these (time, utterance, words) start a dictation within 2 seconds of the last."""
+        watch, at, started = vh.StartWatch(), 0, False
+        for time, utterance, words in heard + ((heard[-1][0] + 2, None, None),):
+            while at < time:
+                started = watch.heard(at) or started
+                at = round(at + 0.1, 1)
+            if words:
+                watch.words(utterance, words.split(), time)
+        return started
+
+    def test_start_phrase(self):
+        for name, (expected, heard) in {
+            "alone": (True, [(1, 0, "start"), (1.3, 0, "start dictation")]),
+            "after a silence": (True, [(1, 0, "[unk]"), (2, 1, "start"), (2.3, 1, "start dictation")]),
+            "stop": (False, [(1, 0, "stop dictation")]),
+            "in a sentence": (False, [(1, 0, "[unk]"), (1.5, 0, "[unk] start dictation")]),
+            "just after other words": (False, [(1, 0, "[unk]"), (1.5, 1, "start dictation")]),
+            "more words follow": (False, [(1, 0, "start dictation"), (1.5, 0, "start dictation [unk]")]),
+            "more words follow after a split": (False, [(1, 0, "start dictation"), (1.6, 1, "[unk]")]),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.started(*heard), expected)
+
+    def test_pause(self):
+        go, paused, phrase, nothing = (vh.Verdict.GO_ON, vh.Verdict.PAUSED, vh.Verdict.STOP_PHRASE,
+                                       vh.Verdict.HEARD_NOTHING)
+        for words, checks in [
+            ("", [(9.9, go), (10, nothing)]),
+            ("fix the bug", [(5.9, go), (6, paused)]),
+            ("fix it because", [(15.9, go), (16, paused)]),
+            ("fix it stop dictation", [(1.6, go), (1.7, phrase)]),
+        ]:
+            watch = vh.PauseWatch(0)
+            watch.words(0, ["start"], 0.5)  # The sound that says "speak now".
+            if words:
+                watch.words(0, words.split(), 1)
+            for now, expected in checks:
+                with self.subTest(words=words, now=now):
+                    self.assertIs(watch.verdict(now), expected)
+
+        watch = vh.PauseWatch(0)
+        watch.words(0, ["stop"], 1)
+        watch.words(1, ["dictation"], 2)  # Said slowly, so the recogniser split it.
+        self.assertIs(watch.verdict(2.7), phrase)
+        watch.words(1, ["dictation", "at", "noon"], 2.8)
+        self.assertIs(watch.verdict(4), go)
+        self.assertEqual([watch.countdown(now) for now in (4, 4.9, 5.9, 7.7)], [None, 3, 2, 1])
+        watch.lost = True
+        self.assertEqual((watch.verdict(60), watch.countdown(7)), (go, None))
+
+        watch = vh.PauseWatch(0)
+        watch.tool_heard(8)  # Words that only the AI tool understood.
+        self.assertIs(watch.verdict(11), go)
+
+    def test_stop_phrase_leaves_the_text(self):
+        for text, rest in {"Fix the bug. Stop dictation.": "Fix the bug.", "Fix it, start the dictation": "Fix it",
+                           "Stop dictation": "", "Stop dictation at noon": "Stop dictation at noon"}.items():
+            self.assertEqual(vh.without_stop_phrase(text), rest)
+
+
 class FakeSession:
     provider, problem, listening = vh.Provider.CLAUDE, None, True
 
@@ -358,6 +422,85 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         daemon.session.state = vh.State.TRANSCRIBING
         daemon.render()
         self.assertIsNone(daemon.limit)
+
+    async def voice_dictation(self, *heard):
+        """Starts one by voice and hears these words. Returns what the session was told and the text."""
+        daemon, told, texts = vh.Daemon(), [], []
+        daemon.session = session = FakeSession(vh.State.READY)
+        session.end = lambda: told.append("end")
+        session.cancel = lambda: told.append("cancel")
+        daemon.listener.hears = True
+        daemon.begin(hands_free=True, by_voice=True)
+        session.state = vh.State.RECORDING
+        daemon.render()
+        await asyncio.sleep(0.05)
+        daemon.pause.since -= 20 if not heard else 1
+        for words in heard:
+            daemon.voice_words(0, words.split())
+        await asyncio.wait_for(daemon.limit, 3)
+        session.state = vh.State.TRANSCRIBING
+        daemon.render()
+        daemon.finish = lambda text, rephrase: asyncio.sleep(0, texts.append(text))
+        daemon.transcribed("Fix it. Stop dictation.", None)
+        self.assertFalse(daemon.listener.dictating)
+        return told, texts
+
+    async def test_dictation_by_voice(self):
+        self.assertEqual(await self.voice_dictation("fix it stop dictation"), (["end"], ["Fix it."]))
+        told, _ = await self.voice_dictation()
+        self.assertEqual(told, ["cancel"])
+
+    async def test_the_microphone_closes_while_the_screen_is_locked(self):
+        folder = Path(tempfile.mkdtemp(dir="/tmp"))  # A socket path must be short.
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "hypr" / "test").mkdir(parents=True)
+        before = {name: os.environ.get(name, "") for name in ("XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE")}
+        self.addCleanup(os.environ.update, before)
+        os.environ.update(XDG_RUNTIME_DIR=str(folder), HYPRLAND_INSTANCE_SIGNATURE="test")
+        locked = False
+
+        async def hyprland(reader, writer):
+            await reader.read(100)
+            writer.write(b'{"locked": %s}' % (b"true" if locked else b"false"))
+            writer.close()
+
+        daemon, calls = vh.Daemon(), []
+        daemon.settings.voice = True
+        daemon.listener.start = lambda: calls.append("open")
+        daemon.listener.stop = lambda: calls.append("closed")
+        async with await asyncio.start_unix_server(hyprland, folder / "hypr" / "test" / ".socket.sock"):
+            watch = asyncio.create_task(daemon.watch_voice())
+            await asyncio.sleep(0.5)
+            locked = True
+            await asyncio.sleep(2)
+            watch.cancel()
+        self.assertEqual(calls, ["open", "closed"])
+
+    async def test_a_key_dictation_ignores_pauses(self):
+        daemon = vh.Daemon()
+        daemon.session = FakeSession(vh.State.READY)
+        daemon.listener.hears = True
+        daemon.command("toggle")
+        daemon.session.state = vh.State.RECORDING
+        daemon.render()
+        await asyncio.sleep(0.2)
+        self.assertIsNone(daemon.pause)
+        daemon.limit.cancel()
+
+    async def test_countdown_before_the_limit(self):
+        limit = vh.HANDS_FREE_LIMIT
+        self.addCleanup(setattr, vh, "HANDS_FREE_LIMIT", limit)
+        vh.HANDS_FREE_LIMIT = 1.2
+        daemon, ended = vh.Daemon(), []
+        daemon.session = FakeSession(vh.State.READY)
+        daemon.session.end = lambda: ended.append(True)
+        daemon.command("toggle")
+        daemon.session.state = vh.State.RECORDING
+        daemon.render()
+        await asyncio.sleep(0.5)
+        self.assertEqual(daemon.desktop.message[0], "0:01 left")
+        await asyncio.wait_for(daemon.limit, 2)
+        self.assertEqual(ended, [True])
 
     async def test_refused_start_keeps_the_rephrase(self):
         daemon = vh.Daemon()
@@ -426,7 +569,6 @@ class ClipboardTests(unittest.IsolatedAsyncioTestCase):
 
 
 def tearDownModule():
-    import shutil
     shutil.rmtree(ROOT)
 
 
